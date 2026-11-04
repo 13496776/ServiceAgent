@@ -155,6 +155,25 @@ def test_owned_order_tool_creates_public_private_and_llm_boundaries_at_query_tim
     assert "id" not in result["llm_context"]
 
 
+def test_submit_refund_uses_the_prepared_values_without_a_second_order_lookup(tmp_path) -> None:
+    class NoSecondOrderLookup(Database):
+        def get_order_by_id(self, order_id: int) -> dict[str, object] | None:
+            raise AssertionError("refund submission must not query the order again")
+
+    database = NoSecondOrderLookup(str(tmp_path / "orders.db"))
+    owned = database.get_order_for_customer("1002", "CUST-001")
+    assert owned is not None
+    result = CustomerServiceTools(database=database).submit_refund(
+        db_order_id=int(owned["id"]),
+        customer_id=int(owned["customer_id"]),
+        amount=float(owned["total_amount"]),
+        idempotency_key="prepared-refund-1002",
+        reason="用户通过客服会话申请退款",
+    ).data
+
+    assert result["submitted"] is True
+
+
 def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_output(tmp_path) -> None:
     class OrderAnswerLLM:
         available = True

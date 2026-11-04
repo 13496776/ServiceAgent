@@ -1,12 +1,7 @@
 from __future__ import annotations
 
-import base64
 import hashlib
-import hmac
-import json
-import os
 import re
-import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -53,7 +48,6 @@ class CustomerServiceTools:
     def __init__(self, database: Database | None = None, retriever: HybridRetriever | None = None) -> None:
         self.database = database or Database()
         self.retriever = retriever or HybridRetriever(self.database)
-        self._confirmation_secret = os.getenv("CONFIRMATION_TOKEN_SECRET", "development-only-change-me").encode()
         self._registry: dict[str, Callable[..., ToolResult]] = {
             "search_knowledge": self.search_knowledge,
             "list_owned_orders": self.list_owned_orders,
@@ -117,41 +111,14 @@ class CustomerServiceTools:
         return ToolResult("prepare_refund", {
             "eligible": eligible, "reason": "订单符合退款条件" if eligible else "订单当前不符合退款条件",
             "amount": float(order["total_amount"]), "status": order["status"],
+            "private_workflow_data": {"customer_id": order["customer_id"]},
         })
 
-    def issue_confirmation(self, *, session_id: str, user_id: str, db_order_id: int, customer_no: str, amount: float) -> str:
-        payload = {"session_id": session_id, "user_id": user_id, "db_order_id": db_order_id,
-                   "customer_no": customer_no, "amount": amount, "exp": int(time.time()) + 900}
-        encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
-        signature = hmac.new(self._confirmation_secret, encoded.encode(), hashlib.sha256).hexdigest()
-        return f"{encoded}.{signature}"
-
-    def _verify_confirmation(self, token: str, *, session_id: str, user_id: str, db_order_id: int, customer_no: str) -> dict[str, Any]:
-        try:
-            encoded, supplied_signature = token.split(".", 1)
-            expected_signature = hmac.new(self._confirmation_secret, encoded.encode(), hashlib.sha256).hexdigest()
-            padded = encoded + "=" * (-len(encoded) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(padded).decode())
-        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-            raise PermissionError("invalid confirmation token") from None
-        expected = {"session_id": session_id, "user_id": user_id, "db_order_id": db_order_id, "customer_no": customer_no}
-        valid = hmac.compare_digest(supplied_signature, expected_signature) and all(payload.get(key) == value for key, value in expected.items())
-        if not valid or payload.get("exp", 0) < time.time():
-            raise PermissionError("expired or mismatched confirmation token")
-        return payload
-
-    def submit_refund(self, *, session_id: str, user_id: str, customer_no: str, db_order_id: int, confirmation_token: str, idempotency_key: str, reason: str) -> ToolResult:
-        confirmation = self._verify_confirmation(confirmation_token, session_id=session_id, user_id=user_id, db_order_id=db_order_id, customer_no=customer_no)
-        prepared = self.prepare_refund(db_order_id, customer_no).data
-        if not prepared.get("eligible"):
-            return ToolResult("submit_refund", {"submitted": False, "reason": prepared["reason"]})
-        order = self.database.get_order_by_id(db_order_id)
-        if order is None or order["customer_no"] != customer_no:
-            return ToolResult("submit_refund", {"submitted": False, "reason": "订单不存在或无权操作"})
+    def submit_refund(self, *, db_order_id: int, customer_id: int, amount: float, idempotency_key: str, reason: str) -> ToolResult:
+        """Create a refund from the already verified data stored in a pending confirmation."""
         values = {
             "request_no": f"RF-{db_order_id}-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]}",
-            "order_id": db_order_id, "customer_id": order["customer_id"], "reason": reason,
-            "amount": confirmation["amount"],
+            "order_id": db_order_id, "customer_id": customer_id, "reason": reason, "amount": amount,
         }
         created, replayed = self.database.insert_idempotent("refund_requests", values, "refund", idempotency_key)
         return ToolResult("submit_refund", {"submitted": True, "replayed": replayed, "request_no": created["request_no"], "status": created["status"], "amount": float(created["amount"])})

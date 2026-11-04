@@ -221,8 +221,8 @@ class OrderAgent(BaseWorker):
 class RefundAgent(BaseWorker):
     name = "refund_agent"
     system_prompt = (
-        "You are the refund worker. You may prepare a refund or submit it. Submission requires the authenticated "
-        "customer, a valid confirmation token, and an idempotency key. Never submit on an unconfirmed request."
+        "You are the refund worker. You may prepare a refund or submit an already prepared refund after explicit "
+        "user confirmation. Never submit on an unconfirmed request."
     )
 
     @staticmethod
@@ -234,39 +234,34 @@ class RefundAgent(BaseWorker):
         if pending and self._confirmed(state.message):
             result = self.tools.call(
                 "submit_refund",
-                session_id=state.session_id,
-                user_id=state.user_id,
-                customer_no=state.customer_no,
                 db_order_id=pending["db_order_id"],
-                confirmation_token=pending["token"],
+                customer_id=pending["customer_id"],
+                amount=pending["amount"],
                 idempotency_key=pending["idempotency_key"],
                 reason=pending["reason"],
             )
             record = self._call_record(result.name, {
-                "authenticated_user": state.user_id, "confirmation_token_present": True,
+                "authenticated_user": state.user_id, "explicit_confirmation": True,
                 "idempotency_key": pending["idempotency_key"], "order_authorized": True,
             }, result.data)
             if not result.data.get("submitted"):
                 return WorkerReport(worker=self.name, status="failed", summary="退款提交被业务规则拒绝。", answer=f"未提交退款：{result.data['reason']}。", tool_calls=[record])
-            return WorkerReport(worker=self.name, status="finish", summary="退款已通过确认令牌和幂等键提交。", answer=f"退款申请已提交，申请单号为 {result.data['request_no']}，状态为 {result.data['status']}。", facts={"refund_request_no": result.data["request_no"], "refund_status": result.data["status"], "amount": result.data["amount"]}, tool_calls=[record])
+            return WorkerReport(worker=self.name, status="finish", summary="退款已通过用户确认和幂等键提交。", answer=f"退款申请已提交，申请单号为 {result.data['request_no']}，状态为 {result.data['status']}。", facts={"refund_request_no": result.data["request_no"], "refund_status": result.data["status"], "amount": result.data["amount"]}, tool_calls=[record])
         if pending:
             return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款已准备，等待用户明确确认。", answer="退款申请仍待确认。回复“确认”即可提交，或回复“exit”终止本次会话。", pending_confirmation=pending)
         if "db_order_id" not in state.private_facts:
             return WorkerReport(worker=self.name, status="continue", summary="退款需要先取得已验证订单事实。", answer="请先提供订单号，以便核验退款资格。")
         db_order_id = int(state.private_facts["db_order_id"])
         prepared = self.tools.call("prepare_refund", db_order_id=db_order_id, customer_no=state.customer_no)
-        record = self._call_record(prepared.name, {"order_authorized": True, "customer_no": "authenticated"}, prepared.data)
+        public_prepared = {key: prepared.data[key] for key in ("eligible", "reason", "amount", "status")}
+        record = self._call_record(prepared.name, {"order_authorized": True, "customer_no": "authenticated"}, public_prepared)
         if not prepared.data["eligible"]:
             return WorkerReport(worker=self.name, status="finish", summary="订单不符合退款规则。", answer=f"订单当前不满足退款条件：{prepared.data['reason']}。", tool_calls=[record])
-        token = self.service_tools.issue_confirmation(
-            session_id=state.session_id, user_id=state.user_id, db_order_id=db_order_id,
-            customer_no=state.customer_no, amount=prepared.data["amount"],
-        )
         pending = {
-            "db_order_id": db_order_id, "amount": prepared.data["amount"], "token": token,
+            "db_order_id": db_order_id, "customer_id": prepared.data["private_workflow_data"]["customer_id"], "amount": prepared.data["amount"],
             "idempotency_key": f"refund:{state.session_id}:{db_order_id}", "reason": "用户通过客服会话申请退款",
         }
-        return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款资格已验证，已签发 15 分钟有效确认令牌。", answer=f"订单 {state.facts['order_no']} 符合退款条件，退款金额为 {prepared.data['amount']}。是否确认提交退款申请？", facts={"amount": prepared.data["amount"], "status": prepared.data["status"]}, pending_confirmation=pending, tool_calls=[record])
+        return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款资格已验证，等待用户明确确认。", answer=f"订单 {state.facts['order_no']} 符合退款条件，退款金额为 {prepared.data['amount']}。是否确认提交退款申请？", facts={"amount": prepared.data["amount"], "status": prepared.data["status"]}, pending_confirmation=pending, tool_calls=[record])
 
 
 class HandoffAgent(BaseWorker):
@@ -308,7 +303,7 @@ class WorkflowValidator:
         for call in report.tool_calls:
             if call["name"] == "submit_refund":
                 args = call["arguments"]
-                if not (args.get("authenticated_user") and args.get("confirmation_token_present") and args.get("idempotency_key")):
+                if not (args.get("authenticated_user") and args.get("explicit_confirmation") and args.get("idempotency_key")):
                     errors.append("refund write lacks authentication, confirmation, or idempotency")
             if call["name"] == "open_handoff_ticket" and not call["arguments"].get("idempotency_key"):
                 errors.append("handoff write lacks idempotency")

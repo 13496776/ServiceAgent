@@ -8,14 +8,14 @@
 |---|---|---|
 | `knowledge_agent` | `search_knowledge` | 只基于 RAG 证据回答，并引用文档编号 |
 | `order_agent` | `list_owned_orders`, `get_owned_order` | 在认证客户的订单集中定位并查询订单 |
-| `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格、签发确认令牌、幂等提交退款 |
+| `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格、等待明确确认、幂等提交退款 |
 | `handoff_agent` | `open_handoff_ticket` | 幂等创建人工工单 |
 
 请求先经过 API 认证取得客户身份和 `customer_no`，再由 LLM 优先、规则降级的意图识别器分类。订单号明确时，数据库在同一条联表查询中同时用 `order_no` 与认证客户的 `customer_no` 过滤；订单号未提供时，`order_agent` 先查询该客户的订单数量：零笔时说明无订单，恰好一笔时自动定位该订单，两笔及以上才要求用户补充订单号。命中的订单行会在工具层立刻标准化并拆分为三种边界：公开摘要供 Supervisor 和 API 轨迹使用、仅含数据库订单 ID 的私有工作流数据供退款流程使用、以及仅含允许业务字段的 LLM 上下文。`order_agent` 不接收原始数据库行。LLM 根据用户意图、原始问题和 LLM 上下文返回 `answer` 与 `used_fields` 的严格 JSON；输出无法通过结构校验时回退到确定性答复。LLM 不能执行数据库查询、决定授权范围或收到客户标识字段。`quantity` 为订单必填正整数，历史订单迁移时默认补为 `1`。
 
 每个 Worker 和 Supervisor 均有独立系统提示词；`ToolScope` 在运行时拒绝未授权工具调用，而不是仅依赖提示词约定。Supervisor 接收的是结构化摘要（已验证 facts、证据、Worker 摘要和待确认状态），不接收完整对话广播。
 
-退款闭环为：`订单归属查询 → 退款资格校验 → 用户回复“确认” → 确认令牌 + 身份 + 幂等键校验 → 创建申请`。确认令牌与会话、用户、订单、金额绑定，默认 15 分钟有效。
+退款闭环为：`订单归属查询 → 退款资格校验 → 用户回复“确认” → 使用已核验的待确认数据和幂等键创建申请`。退款资格、归属、内部订单 ID、客户 ID 与金额会在待确认状态中保留；确认提交不再次查询订单。
 
 ### API 认证与幂等
 
@@ -28,7 +28,6 @@ export CUSTOMER_SERVICE_API_KEYS='{
   "customer-secret": {"user_id":"u-1","customer_no":"CUST-001","role":"customer"},
   "admin-secret": {"user_id":"ops-1","role":"admin"}
 }'
-export CONFIRMATION_TOKEN_SECRET='replace-with-a-random-secret'
 ```
 
 未配置时仅为本地演示提供 `demo-customer-token` 与 `demo-admin-token`，不得用于生产。前端通过 `VITE_CUSTOMER_SERVICE_API_KEY` 传入演示 Token；生产应由自己的身份提供方签发短期 Token，而不是把长期密钥打包到浏览器。
