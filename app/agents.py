@@ -27,6 +27,7 @@ class WorkerReport(BaseModel):
     summary: str = Field(min_length=1, max_length=1200)
     answer: str = ""
     facts: dict[str, Any] = Field(default_factory=dict)
+    private_facts: dict[str, Any] = Field(default_factory=dict)
     evidence: list[dict[str, str]] = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     pending_confirmation: dict[str, Any] | None = None
@@ -53,6 +54,8 @@ class WorkflowState(BaseModel):
     # routing only, never a source of business facts or tool arguments.
     conversation_summary: str = Field(default="", max_length=2000)
     facts: dict[str, Any] = Field(default_factory=dict)
+    # Private facts are retained for deterministic downstream operations but never shown to the supervisor or API response.
+    private_facts: dict[str, Any] = Field(default_factory=dict)
     evidence: list[dict[str, str]] = Field(default_factory=list)
     worker_summaries: list[dict[str, Any]] = Field(default_factory=list)
     pending_confirmation: dict[str, Any] | None = None
@@ -149,26 +152,15 @@ class OrderAgent(BaseWorker):
         "used_fields may contain only supplied order-context field names."
     )
 
-    _CONTEXT_FIELDS = frozenset({
-        "order_no", "product_no", "product_name", "quantity", "status", "total_amount", "refundable",
-        "placed_at", "eta", "carrier", "tracking_no", "shipment_status", "last_location", "address",
-    })
-
-    @classmethod
-    def _authorized_context(cls, order: dict[str, Any]) -> dict[str, Any]:
-        """Remove identity fields that are irrelevant to an order answer before calling the LLM."""
-        return {key: order[key] for key in cls._CONTEXT_FIELDS if key in order}
-
-    def _fallback_answer(self, order: dict[str, Any], facts: dict[str, Any]) -> str:
+    def _fallback_answer(self, context: dict[str, Any]) -> str:
         """Keep the demo usable without an LLM or when a model response is malformed."""
         return (
-            f"订单 {facts['order_no']}：商品“{order['product_name']}”（{order['product_no']}），购买数量为 {order['quantity']} 件；"
-            f"订单状态为 {order['status']}，物流状态为 {order['shipment_status'] or '暂无'}，最新位置为 {order['last_location'] or '暂无'}，"
-            f"预计送达 {order['eta'] or '暂无'}，收货地址为 {order['address'] or '暂无'}。"
+            f"订单 {context['order_no']}：商品“{context['product_name']}”（{context['product_no']}），购买数量为 {context['quantity']} 件；"
+            f"订单状态为 {context['status']}，物流状态为 {context['shipment_status'] or '暂无'}，最新位置为 {context['last_location'] or '暂无'}，"
+            f"预计送达 {context['eta'] or '暂无'}，收货地址为 {context['address'] or '暂无'}。"
         )
 
-    def _llm_answer(self, state: WorkflowState, order: dict[str, Any]) -> str | None:
-        context = self._authorized_context(order)
+    def _llm_answer(self, state: WorkflowState, context: dict[str, Any]) -> str | None:
         request = json.dumps(
             {"user_intent": state.intent, "user_message": state.message, "authorized_order": context},
             ensure_ascii=False,
@@ -209,13 +201,13 @@ class OrderAgent(BaseWorker):
         if not result.data["found"]:
             record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, result.data)
             return WorkerReport(worker=self.name, status="finish", summary="订单不存在或不属于当前用户。", answer=f"没有找到你有权限查看的订单 {order_no}。", tool_calls=([candidate_record] if candidate_record else []) + [record])
-        # Keep the complete order inside this worker. Public traces and shared workflow facts receive only this summary.
-        order = result.data["order"]
-        facts = dict(result.data["summary"])
+        facts = dict(result.data["public_summary"])
+        private_facts = dict(result.data["private_workflow_data"])
+        llm_context = dict(result.data["llm_context"])
         record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, {"found": True, **facts})
         if state.intent == "refund":
-            return WorkerReport(worker=self.name, status="continue", summary="已取得并验证退款订单事实，等待退款 worker 处理。", facts=facts, tool_calls=[record])
-        answer = self._llm_answer(state, order) or self._fallback_answer(order, facts)
+            return WorkerReport(worker=self.name, status="continue", summary="已取得并验证退款订单事实，等待退款 worker 处理。", facts=facts, private_facts=private_facts, tool_calls=[record])
+        answer = self._llm_answer(state, llm_context) or self._fallback_answer(llm_context)
         return WorkerReport(
             worker=self.name,
             status="finish",
@@ -252,26 +244,27 @@ class RefundAgent(BaseWorker):
             )
             record = self._call_record(result.name, {
                 "authenticated_user": state.user_id, "confirmation_token_present": True,
-                "idempotency_key": pending["idempotency_key"], "db_order_id": pending["db_order_id"],
+                "idempotency_key": pending["idempotency_key"], "order_authorized": True,
             }, result.data)
             if not result.data.get("submitted"):
                 return WorkerReport(worker=self.name, status="failed", summary="退款提交被业务规则拒绝。", answer=f"未提交退款：{result.data['reason']}。", tool_calls=[record])
             return WorkerReport(worker=self.name, status="finish", summary="退款已通过确认令牌和幂等键提交。", answer=f"退款申请已提交，申请单号为 {result.data['request_no']}，状态为 {result.data['status']}。", facts={"refund_request_no": result.data["request_no"], "refund_status": result.data["status"], "amount": result.data["amount"]}, tool_calls=[record])
         if pending:
             return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款已准备，等待用户明确确认。", answer="退款申请仍待确认。回复“确认”即可提交，或回复“exit”终止本次会话。", pending_confirmation=pending)
-        if "db_order_id" not in state.facts:
+        if "db_order_id" not in state.private_facts:
             return WorkerReport(worker=self.name, status="continue", summary="退款需要先取得已验证订单事实。", answer="请先提供订单号，以便核验退款资格。")
-        prepared = self.tools.call("prepare_refund", db_order_id=int(state.facts["db_order_id"]), customer_no=state.customer_no)
-        record = self._call_record(prepared.name, {"db_order_id": state.facts["db_order_id"], "customer_no": "authenticated"}, prepared.data)
+        db_order_id = int(state.private_facts["db_order_id"])
+        prepared = self.tools.call("prepare_refund", db_order_id=db_order_id, customer_no=state.customer_no)
+        record = self._call_record(prepared.name, {"order_authorized": True, "customer_no": "authenticated"}, prepared.data)
         if not prepared.data["eligible"]:
             return WorkerReport(worker=self.name, status="finish", summary="订单不符合退款规则。", answer=f"订单当前不满足退款条件：{prepared.data['reason']}。", tool_calls=[record])
         token = self.service_tools.issue_confirmation(
-            session_id=state.session_id, user_id=state.user_id, db_order_id=prepared.data["db_order_id"],
+            session_id=state.session_id, user_id=state.user_id, db_order_id=db_order_id,
             customer_no=state.customer_no, amount=prepared.data["amount"],
         )
         pending = {
-            "db_order_id": prepared.data["db_order_id"], "amount": prepared.data["amount"], "token": token,
-            "idempotency_key": f"refund:{state.session_id}:{prepared.data['db_order_id']}", "reason": "用户通过客服会话申请退款",
+            "db_order_id": db_order_id, "amount": prepared.data["amount"], "token": token,
+            "idempotency_key": f"refund:{state.session_id}:{db_order_id}", "reason": "用户通过客服会话申请退款",
         }
         return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款资格已验证，已签发 15 分钟有效确认令牌。", answer=f"订单 {state.facts['order_no']} 符合退款条件，退款金额为 {prepared.data['amount']}。是否确认提交退款申请？", facts={"amount": prepared.data["amount"], "status": prepared.data["status"]}, pending_confirmation=pending, tool_calls=[record])
 
@@ -293,13 +286,15 @@ class WorkflowValidator:
     """Schema gate plus deterministic safety rules between every DAG edge."""
 
     _PII = re.compile(r"(?:1\d{10}|[\w.+-]+@[\w.-]+)")
-    _ORDER_FACTS = {"order_no", "db_order_id", "customer_id", "status", "amount", "total_amount", "quantity"}
+    _ORDER_FACTS = {"order_no", "status", "amount", "total_amount", "quantity"}
 
     @classmethod
     def validate(cls, report: WorkerReport, state: WorkflowState) -> list[str]:
         errors: list[str] = []
         if not report.worker or not report.summary:
             errors.append("worker output does not satisfy schema")
+        if report.private_facts and (report.worker != "order_agent" or set(report.private_facts) != {"db_order_id"}):
+            errors.append("unexpected private workflow data")
         owner_authorized_order_reply = report.worker == "order_agent" and report.facts.get("owner_verified") is True
         if cls._PII.search(report.answer) or "电话" in report.answer or ("地址" in report.answer and not owner_authorized_order_reply):
             errors.append("reply may contain PII")
@@ -357,7 +352,7 @@ class MultiAgentOrchestrator:
         if state.intent == "human_handoff":
             return ["handoff_agent"]
         if state.intent == "refund":
-            return ["refund_agent"] if "db_order_id" in state.facts else ["order_agent"]
+            return ["refund_agent"] if "db_order_id" in state.private_facts else ["order_agent"]
         if state.intent == "order_tracking":
             return ["order_agent"]
         return ["knowledge_agent", "handoff_agent"]
@@ -386,7 +381,7 @@ class MultiAgentOrchestrator:
 
     @staticmethod
     def _fingerprint(report: WorkerReport) -> str:
-        stable = {"worker": report.worker, "status": report.status, "facts": report.facts, "evidence": report.evidence, "pending": bool(report.pending_confirmation)}
+        stable = {"worker": report.worker, "status": report.status, "facts": report.facts, "private_facts": report.private_facts, "evidence": report.evidence, "pending": bool(report.pending_confirmation)}
         return hashlib.sha256(json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
     def _load_previous(self, session_id: str) -> dict[str, Any]:
@@ -396,7 +391,7 @@ class MultiAgentOrchestrator:
             return {}
         try:
             saved = json.loads(raw)
-            loaded = {key: saved.get(key) for key in ("facts", "evidence", "worker_summaries", "pending_confirmation") if saved.get(key) is not None}
+            loaded = {key: saved.get(key) for key in ("facts", "private_facts", "evidence", "worker_summaries", "pending_confirmation") if saved.get(key) is not None}
             loaded["intent"] = task_state.get("intent", "")
             return loaded
         except (TypeError, json.JSONDecodeError):
@@ -479,6 +474,7 @@ class MultiAgentOrchestrator:
                 break
             state.fingerprints.append(fingerprint)
             state.facts.update(report.facts)
+            state.private_facts.update(report.private_facts)
             state.evidence = report.evidence or state.evidence
             state.worker_summaries.append({"worker": report.worker, "status": report.status, "summary": report.summary, "facts": report.facts, "evidence": report.evidence})
             state.pending_confirmation = report.pending_confirmation

@@ -50,6 +50,8 @@ async def test_order_flow_uses_supervisor_and_owned_tool(client) -> None:
     assert body["rounds"] == 1
     assert "运输中" in body["reply"]
     assert body["tool_calls"][0]["name"] == "get_owned_order"
+    assert "db_order_id" not in body["tool_calls"][0]["result"]
+    assert "customer_id" not in body["tool_calls"][0]["result"]
     assert any("supervisor -> order_agent" in item for item in body["trace"])
     assert (await client.get("/sessions/flow-order", headers=CUSTOMER_HEADERS)).status_code == 200
 
@@ -136,6 +138,21 @@ def test_owned_order_query_filters_by_order_and_authenticated_customer_in_sql(tm
     assert owned is not None
     assert owned["order_no"] == "1001"
     assert database.get_order_for_customer("1001", "CUST-OTHER") is None
+
+
+def test_owned_order_tool_creates_public_private_and_llm_boundaries_at_query_time(tmp_path) -> None:
+    tools = CustomerServiceTools(database=Database(str(tmp_path / "orders.db")))
+
+    result = tools.get_owned_order("1001", "CUST-001").data
+
+    assert set(result) == {"found", "public_summary", "private_workflow_data", "llm_context"}
+    assert result["public_summary"]["order_no"] == "1001"
+    assert "address" not in result["public_summary"]
+    assert "customer_id" not in result["public_summary"]
+    assert result["private_workflow_data"] == {"db_order_id": 1}
+    assert result["llm_context"]["address"] == "上海市浦东新区"
+    assert "customer_no" not in result["llm_context"]
+    assert "id" not in result["llm_context"]
 
 
 def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_output(tmp_path) -> None:

@@ -41,6 +41,15 @@ class ToolScope:
 class CustomerServiceTools:
     """Deterministic adapters; workers receive only narrowed ToolScope objects."""
 
+    _ORDER_LLM_FIELDS = frozenset({
+        "order_no", "product_no", "product_name", "quantity", "status", "total_amount", "refundable",
+        "placed_at", "eta", "carrier", "tracking_no", "shipment_status", "last_location", "address",
+    })
+    _ORDER_PUBLIC_FIELDS = frozenset({
+        "order_no", "status", "eta", "shipment_status", "last_location", "total_amount", "refundable",
+        "product_no", "product_name", "quantity",
+    })
+
     def __init__(self, database: Database | None = None, retriever: HybridRetriever | None = None) -> None:
         self.database = database or Database()
         self.retriever = retriever or HybridRetriever(self.database)
@@ -74,23 +83,31 @@ class CustomerServiceTools:
     def list_owned_orders(self, customer_no: str) -> ToolResult:
         return ToolResult("list_owned_orders", self.database.list_order_candidates_for_customer(customer_no))
 
+    @staticmethod
+    def _normalize_order(order: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: (float(value) if key == "total_amount" else bool(value) if key == "refundable" else value)
+            for key, value in order.items()
+        }
+
+    @classmethod
+    def _order_boundaries(cls, order: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Build every downstream data view immediately after an authorized query."""
+        normalized = cls._normalize_order(order)
+        return {
+            "public_summary": {
+                **{key: normalized[key] for key in cls._ORDER_PUBLIC_FIELDS},
+                "owner_verified": True,
+            },
+            "private_workflow_data": {"db_order_id": normalized["id"]},
+            "llm_context": {key: normalized[key] for key in cls._ORDER_LLM_FIELDS},
+        }
+
     def get_owned_order(self, order_no: str, customer_no: str) -> ToolResult:
         order = self.database.get_order_for_customer(order_no, customer_no)
         if order is None:
             return ToolResult("get_owned_order", {"found": False, "order_no": order_no})
-        # The full order is deliberately scoped to the already-authorized order worker.
-        # It is not copied into workflow state, the supervisor summary, or public traces.
-        full_order = {key: (float(value) if key == "total_amount" else bool(value) if key == "refundable" else value) for key, value in order.items()}
-        summary = {
-            "order_no": full_order["order_no"], "db_order_id": full_order["id"],
-            "customer_id": full_order["customer_id"], "status": full_order["status"], "eta": full_order["eta"],
-            "shipment_status": full_order["shipment_status"], "last_location": full_order["last_location"],
-            "total_amount": full_order["total_amount"], "refundable": full_order["refundable"],
-            "product_no": full_order["product_no"], "product_name": full_order["product_name"],
-            "quantity": full_order["quantity"],
-            "owner_verified": True,
-        }
-        return ToolResult("get_owned_order", {"found": True, "owner_verified": True, "order": full_order, "summary": summary})
+        return ToolResult("get_owned_order", {"found": True, **self._order_boundaries(order)})
 
     def prepare_refund(self, db_order_id: int, customer_no: str) -> ToolResult:
         order = self.database.get_order_by_id(db_order_id)
@@ -99,7 +116,6 @@ class CustomerServiceTools:
         eligible = bool(order["refundable"])
         return ToolResult("prepare_refund", {
             "eligible": eligible, "reason": "订单符合退款条件" if eligible else "订单当前不符合退款条件",
-            "db_order_id": order["id"], "customer_id": order["customer_id"],
             "amount": float(order["total_amount"]), "status": order["status"],
         })
 
@@ -129,9 +145,12 @@ class CustomerServiceTools:
         prepared = self.prepare_refund(db_order_id, customer_no).data
         if not prepared.get("eligible"):
             return ToolResult("submit_refund", {"submitted": False, "reason": prepared["reason"]})
+        order = self.database.get_order_by_id(db_order_id)
+        if order is None or order["customer_no"] != customer_no:
+            return ToolResult("submit_refund", {"submitted": False, "reason": "订单不存在或无权操作"})
         values = {
             "request_no": f"RF-{db_order_id}-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]}",
-            "order_id": db_order_id, "customer_id": prepared["customer_id"], "reason": reason,
+            "order_id": db_order_id, "customer_id": order["customer_id"], "reason": reason,
             "amount": confirmation["amount"],
         }
         created, replayed = self.database.insert_idempotent("refund_requests", values, "refund", idempotency_key)
