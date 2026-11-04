@@ -29,7 +29,7 @@ class LLMIntentPayload(BaseModel):
 
 
 class FusionIntentRecognizer:
-    """Fuses lexical, entity and dialogue-state signals instead of a single keyword route."""
+    """Uses an LLM for classification and falls back to lexical routing when needed."""
 
     RULES = {
         "human_handoff": ("人工", "投诉", "举报", "生气", "转接"),
@@ -48,22 +48,27 @@ class FusionIntentRecognizer:
     )
 
     def recognize(self, message: str, task_state: dict[str, str] | None = None, llm: "LLMRuntime | None" = None) -> IntentDecision:
-        fallback = self._rule_decision(message, task_state)
-        if not llm or not llm.available:
-            return fallback
-        raw = llm.answer(self._LLM_PROMPT, message, [], max_tokens=200)
-        if not raw:
-            return fallback
-        try:
-            parsed = LLMIntentPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
-            entities = dict(fallback.entities)
-            if parsed.order_no and re.fullmatch(r"[0-9]{4,}", parsed.order_no):
-                entities["order_no"] = parsed.order_no
-            candidates = [{"intent": parsed.intent, "score": 1.0}]
-            candidates.extend(candidate for candidate in fallback.candidates if candidate["intent"] != parsed.intent)
-            return IntentDecision(parsed.intent, 1.0, candidates, entities, {**fallback.signals, "llm": 1.0})
-        except (AttributeError, ValidationError):
-            return fallback
+        if llm and llm.available:
+            raw = llm.answer(self._LLM_PROMPT, message, [], max_tokens=200)
+            if raw:
+                try:
+                    parsed = LLMIntentPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
+                    entities: dict[str, str] = {}
+                    if parsed.order_no and re.fullmatch(r"[0-9]{4,}", parsed.order_no):
+                        entities["order_no"] = parsed.order_no
+                    return IntentDecision(
+                        parsed.intent,
+                        1.0,
+                        [{"intent": parsed.intent, "score": 1.0}],
+                        entities,
+                        {"llm": 1.0},
+                    )
+                except (AttributeError, ValidationError):
+                    pass
+
+        # Rules are deliberately evaluated only when the LLM is unavailable,
+        # produces no response, or fails the strict response schema.
+        return self._rule_decision(message, task_state)
 
     def _rule_decision(self, message: str, task_state: dict[str, str] | None = None) -> IntentDecision:
         scores = {intent: 0.0 for intent in self.RULES}

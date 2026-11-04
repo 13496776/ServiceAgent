@@ -306,18 +306,29 @@ def test_order_agent_requests_an_order_number_only_when_owned_orders_are_ambiguo
     assert [call["name"] for call in report.tool_calls] == ["list_owned_orders"]
 
 
-def test_intent_recognizer_prefers_a_valid_llm_result_and_keeps_local_order_extraction() -> None:
+def test_intent_recognizer_uses_a_valid_llm_result_without_evaluating_rules() -> None:
     class IntentLLM:
         available = True
 
         def answer(self, *args: object, **kwargs: object) -> str:
-            return '{"intent":"order_tracking","order_no":null}'
+            return '{"intent":"order_tracking","order_no":"1001"}'
 
     decision = FusionIntentRecognizer().recognize("查看订单1001的物流", llm=IntentLLM())
 
     assert decision.intent == "order_tracking"
     assert decision.entities["order_no"] == "1001"
     assert decision.signals["llm"] == 1.0
+
+
+def test_intent_recognizer_uses_rules_when_llm_is_unavailable() -> None:
+    class UnavailableLLM:
+        available = False
+
+    decision = FusionIntentRecognizer().recognize("查看订单1001的物流", llm=UnavailableLLM())
+
+    assert decision.intent == "order_tracking"
+    assert decision.entities["order_no"] == "1001"
+    assert "llm" not in decision.signals
 
 
 def test_durable_conversation_summary_is_available_to_supervisor() -> None:
