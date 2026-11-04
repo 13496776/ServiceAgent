@@ -123,19 +123,19 @@ class CustomerServiceTools:
         created, replayed = self.database.insert_idempotent("refund_requests", values, "refund", idempotency_key)
         return ToolResult("submit_refund", {"submitted": True, "replayed": replayed, "request_no": created["request_no"], "status": created["status"], "amount": float(created["amount"])})
 
-    def open_handoff_ticket(self, *, customer_no: str, session_id: str, message: str, idempotency_key: str) -> ToolResult:
+    def open_handoff_ticket(self, *, customer_no: str, category: str, topic: str, order_no: str | None, idempotency_key: str) -> ToolResult:
         customer = self.database.get_customer_by_no(customer_no)
         if customer is None:
             return ToolResult("open_handoff_ticket", {"created": False, "reason": "customer not found"})
         values = {
             "ticket_no": f"TK-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:12]}",
-            "customer_id": customer["id"], "category": "human_handoff", "subject": "用户请求人工客服",
-            "description": self._redact_pii(message)[:1000], "priority": "normal",
+            "customer_id": customer["id"], "category": category, "subject": f"人工客服：{topic.replace('_', ' ')}",
+            "description": f"semantic_topic={topic}; order_no={order_no or 'unspecified'}", "priority": "normal",
         }
         created, replayed = self.database.insert_idempotent("support_tickets", values, "handoff", idempotency_key)
         return ToolResult("open_handoff_ticket", {"created": True, "replayed": replayed, "ticket_no": created["ticket_no"], "status": created["status"]})
 
     @staticmethod
-    def _redact_pii(message: str) -> str:
+    def redact_pii(message: str) -> str:
         message = re.sub(r"1\d{10}", "[PHONE_REDACTED]", message)
         return re.sub(r"[\w.+-]+@[\w.-]+", "[EMAIL_REDACTED]", message)

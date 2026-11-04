@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.main import app
-from app.agents import MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
+from app.agents import HandoffAgent, MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
 from app.database import Database
 from app.intent import FusionIntentRecognizer
 from app.tools import CustomerServiceTools
@@ -206,6 +206,28 @@ def test_refund_agent_uses_a_structured_llm_confirmation_before_submitting(tmp_p
     assert report.status == "finish"
     assert report.tool_calls[0]["name"] == "submit_refund"
     assert json.loads(llm.calls[0][1])["user_message"] == "可以，帮我提交吧"
+
+
+def test_handoff_agent_deduplicates_semantically_equivalent_llm_extractions(tmp_path) -> None:
+    class HandoffLLM:
+        available = True
+
+        def answer(self, *args: object, **kwargs: object) -> str:
+            return '{"category":"order","topic":"delivery_tracking","order_no":"1001"}'
+
+    tools = CustomerServiceTools(database=Database(str(tmp_path / "handoff.db")))
+    agent = HandoffAgent(tools.scope("handoff_agent", "open_handoff_ticket"), HandoffLLM(), tools)
+    first = agent.run(WorkflowState(
+        session_id="handoff-a", user_id="demo-user", customer_no="CUST-001",
+        message="订单1001物流两天没有更新，请转人工。", intent="human_handoff", intent_confidence=1.0,
+    ))
+    second = agent.run(WorkflowState(
+        session_id="handoff-b", user_id="demo-user", customer_no="CUST-001",
+        message="请人工客服帮我看看订单1001为什么物流停滞。", intent="human_handoff", intent_confidence=1.0,
+    ))
+
+    assert first.facts["ticket_no"] == second.facts["ticket_no"]
+    assert second.tool_calls[0]["result"]["replayed"] is True
 
 
 def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_output(tmp_path) -> None:

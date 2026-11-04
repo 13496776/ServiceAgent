@@ -51,6 +51,16 @@ class RefundConfirmationPayload(BaseModel):
     reply: str = Field(min_length=1, max_length=1000)
 
 
+class HandoffTicketPayload(BaseModel):
+    """Canonical ticket fields used to deduplicate equivalent handoff requests."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: Literal["order", "refund", "account", "technical", "complaint", "other"]
+    topic: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$")
+    order_no: str | None = None
+
+
 class WorkflowState(BaseModel):
     session_id: str
     user_id: str
@@ -322,15 +332,80 @@ class RefundAgent(BaseWorker):
 
 class HandoffAgent(BaseWorker):
     name = "handoff_agent"
-    system_prompt = "You are the handoff worker. Create one idempotent human-support ticket for an authenticated customer and finish."
+    system_prompt = "You are the handoff worker. Extract canonical ticket fields, then create one idempotent human-support ticket for an authenticated customer."
+    extraction_prompt = (
+        "Extract canonical fields for semantic deduplication of a human-support request. Return strict JSON only: "
+        '{"category":"order|refund|account|technical|complaint|other",'
+        '"topic":"stable_lowercase_snake_case", "order_no":"4+ digit order number or null"}. '
+        "Use the same category and topic for paraphrases of the same problem. Do not include user names, contact details, or free-form wording."
+    )
+
+    @staticmethod
+    def _fallback_ticket_payload(message: str) -> HandoffTicketPayload:
+        normalized = message.lower()
+        if any(word in normalized for word in ("退款", "退货", "售后")):
+            category, topic = "refund", "refund_request"
+        elif any(word in normalized for word in ("订单", "物流", "快递", "配送")):
+            category, topic = "order", "order_delivery"
+        elif any(word in normalized for word in ("账户", "账号", "登录", "密码")):
+            category, topic = "account", "account_access"
+        elif any(word in normalized for word in ("技术", "故障", "报错", "无法使用", "崩溃")):
+            category, topic = "technical", "technical_support"
+        elif any(word in normalized for word in ("投诉", "举报", "不满")):
+            category, topic = "complaint", "service_complaint"
+        elif "人工" in normalized or "转接" in normalized:
+            category, topic = "other", "human_support"
+        else:
+            category, topic = "other", f"other_{hashlib.sha256(normalized.encode()).hexdigest()[:16]}"
+        matched = re.search(r"(?:订单号|订单|单号)?\s*([0-9]{4,})", message)
+        return HandoffTicketPayload(category=category, topic=topic, order_no=matched.group(1) if matched else None)
+
+    def _ticket_payload(self, state: WorkflowState) -> HandoffTicketPayload:
+        fallback = self._fallback_ticket_payload(state.message)
+        if not self.llm.available:
+            return fallback
+        request = json.dumps({"user_message": self.service_tools.redact_pii(state.message)}, ensure_ascii=False)
+        raw = self.llm.answer(self.extraction_prompt, request, [], max_tokens=300)
+        if raw:
+            try:
+                payload = HandoffTicketPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
+                if payload.order_no is None or re.fullmatch(r"[0-9]{4,}", payload.order_no):
+                    return payload
+            except (AttributeError, ValidationError):
+                pass
+        return fallback
+
+    @staticmethod
+    def _idempotency_key(customer_no: str, ticket: HandoffTicketPayload) -> str:
+        semantic_fields = {
+            "customer_no": customer_no,
+            "category": ticket.category,
+            "topic": ticket.topic,
+            "order_no": ticket.order_no,
+        }
+        digest = hashlib.sha256(json.dumps(semantic_fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        return f"handoff:{digest[:32]}"
 
     def run(self, state: WorkflowState) -> WorkerReport:
-        key = f"handoff:{state.session_id}:{hashlib.sha256(state.message.encode()).hexdigest()[:16]}"
-        result = self.tools.call("open_handoff_ticket", customer_no=state.customer_no, session_id=state.session_id, message=state.message, idempotency_key=key)
-        record = self._call_record(result.name, {"authenticated_customer": True, "idempotency_key": key}, result.data)
+        ticket = self._ticket_payload(state)
+        key = self._idempotency_key(state.customer_no, ticket)
+        result = self.tools.call(
+            "open_handoff_ticket",
+            customer_no=state.customer_no,
+            category=ticket.category,
+            topic=ticket.topic,
+            order_no=ticket.order_no,
+            idempotency_key=key,
+        )
+        record = self._call_record(
+            result.name,
+            {"authenticated_customer": True, "category": ticket.category, "topic": ticket.topic, "order_no": ticket.order_no, "idempotency_key": key},
+            result.data,
+        )
         if not result.data.get("created"):
             return WorkerReport(worker=self.name, status="failed", summary="无法创建人工工单。", answer="暂时无法创建人工工单，请稍后再试。", tool_calls=[record])
-        return WorkerReport(worker=self.name, status="handoff", summary="已创建幂等人工转接工单。", answer=f"已创建人工客服工单 {result.data['ticket_no']}，请稍候处理。", facts={"ticket_no": result.data["ticket_no"]}, tool_calls=[record])
+        summary = "复用了语义相同的人工转接工单。" if result.data["replayed"] else "已创建语义去重的人工转接工单。"
+        return WorkerReport(worker=self.name, status="handoff", summary=summary, answer=f"已创建人工客服工单 {result.data['ticket_no']}，请稍候处理。", facts={"ticket_no": result.data["ticket_no"]}, tool_calls=[record])
 
 
 class WorkflowValidator:
