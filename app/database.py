@@ -130,11 +130,19 @@ class Database:
             return self.row(row)
 
     def get_order_for_customer(self, order_no: str, customer_no: str) -> dict[str, Any] | None:
-        """Return an order only when it belongs to the authenticated customer."""
-        order = self.get_order(order_no)
-        if order is None or order["customer_no"] != customer_no:
-            return None
-        return order
+        """Return an order only when its number and owner match in the same query."""
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT o.*, c.customer_no, p.product_no, p.name AS product_name, "
+                "s.carrier, s.tracking_no, s.status AS shipment_status, s.last_location "
+                "FROM orders o "
+                "JOIN customers c ON c.id=o.customer_id "
+                "JOIN products p ON p.id=o.product_id "
+                "LEFT JOIN shipments s ON s.order_id=o.id "
+                "WHERE o.order_no=? AND c.customer_no=?",
+                (order_no, customer_no),
+            ).fetchone()
+            return self.row(row)
 
     def get_order_by_id(self, order_id: int) -> dict[str, Any] | None:
         with self.connection() as conn:

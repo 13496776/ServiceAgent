@@ -11,7 +11,7 @@
 | `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格、签发确认令牌、幂等提交退款 |
 | `handoff_agent` | `open_handoff_ticket` | 幂等创建人工工单 |
 
-认证客户查询到自己名下订单后，`order_agent` 可在其受限执行上下文中读取完整订单、产品和物流记录，并回答商品名称、购买数量或完整订单详情；完整原始记录不会进入 Supervisor 摘要或公开工具轨迹。`quantity` 为订单必填正整数，历史订单迁移时默认补为 `1`。
+订单请求先由意图识别器分类，再由 API 认证层取得客户身份和 `customer_no`。`order_agent` 从消息中取得订单号；缺少订单号时会追问。数据库在同一条联表查询中同时用 `order_no` 与认证客户的 `customer_no` 过滤，只有命中的已授权订单才会提供给 Agent。随后 Agent 将用户意图、原始问题和已授权订单的业务字段交给 LLM，要求返回 `answer` 与 `used_fields` 的严格 JSON；输出无法通过结构校验时回退到确定性答复。LLM 不能执行数据库查询、决定授权范围或收到客户标识字段。完整原始记录不会进入 Supervisor 摘要或公开工具轨迹。`quantity` 为订单必填正整数，历史订单迁移时默认补为 `1`。
 
 每个 Worker 和 Supervisor 均有独立系统提示词；`ToolScope` 在运行时拒绝未授权工具调用，而不是仅依赖提示词约定。Supervisor 接收的是结构化摘要（已验证 facts、证据、Worker 摘要和待确认状态），不接收完整对话广播。
 

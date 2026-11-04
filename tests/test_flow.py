@@ -5,7 +5,9 @@ import httpx
 import pytest
 
 from app.main import app
-from app.agents import MultiAgentOrchestrator
+from app.agents import MultiAgentOrchestrator, OrderAgent, WorkflowState
+from app.database import Database
+from app.tools import CustomerServiceTools
 
 
 CUSTOMER_HEADERS = {"Authorization": "Bearer demo-customer-token"}
@@ -121,6 +123,49 @@ async def test_rag_and_admin_data_access(client) -> None:
     assert knowledge.json()[0]["doc_no"] == "KB-REFUND-001"
     evaluation = await client.get("/eval/retrieval", params={"k": 3})
     assert evaluation.status_code == 200
+
+
+def test_owned_order_query_filters_by_order_and_authenticated_customer_in_sql(tmp_path) -> None:
+    class NoUnscopedOrderLookup(Database):
+        def get_order(self, order_no: str) -> dict[str, object] | None:
+            raise AssertionError("owned-order lookup must not call the unscoped get_order method")
+
+    database = NoUnscopedOrderLookup(str(tmp_path / "orders.db"))
+    owned = database.get_order_for_customer("1001", "CUST-001")
+    assert owned is not None
+    assert owned["order_no"] == "1001"
+    assert database.get_order_for_customer("1001", "CUST-OTHER") is None
+
+
+def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_output(tmp_path) -> None:
+    class OrderAnswerLLM:
+        available = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+            self.calls.append((system_prompt, message))
+            return '{"answer":"订单正在运输中，最新位置是上海转运中心。","used_fields":["shipment_status","last_location"]}'
+
+    database = Database(str(tmp_path / "orders.db"))
+    tools = CustomerServiceTools(database=database)
+    llm = OrderAnswerLLM()
+    agent = OrderAgent(tools.scope("order_agent", "get_owned_order"), llm, tools)
+    state = WorkflowState(
+        session_id="order-llm", user_id="demo-user", customer_no="CUST-001",
+        message="请用一句话说明订单1001目前在哪里", intent="order_tracking", intent_confidence=1.0,
+    )
+
+    report = agent.run(state)
+
+    assert report.answer == "订单正在运输中，最新位置是上海转运中心。"
+    context = json.loads(llm.calls[0][1])
+    assert context["user_intent"] == "order_tracking"
+    assert context["user_message"] == state.message
+    assert context["authorized_order"]["order_no"] == "1001"
+    assert "customer_no" not in context["authorized_order"]
+    assert "address" not in str(report.tool_calls)
 
 
 def test_durable_conversation_summary_is_available_to_supervisor() -> None:
