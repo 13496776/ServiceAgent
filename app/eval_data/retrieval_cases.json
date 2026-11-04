@@ -1,0 +1,4 @@
+[
+  {"id": "refund-policy", "query": "已签收的订单如何退款", "expected_doc_nos": ["KB-REFUND-001"]},
+  {"id": "technical-support", "query": "产品故障应该如何提交技术支持工单", "expected_doc_nos": ["KB-TECH-001"]}
+]

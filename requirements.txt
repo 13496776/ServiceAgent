@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+httpx
+pytest
+# Production RAG and memory integrations. The application has local fallbacks
+# when these optional services/models are unavailable during development.
+redis
+sentence-transformers
+locust>=2.32,<3

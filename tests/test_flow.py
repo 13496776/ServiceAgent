@@ -1,0 +1,158 @@
+import json
+import uuid
+
+import httpx
+import pytest
+
+from app.main import app
+from app.agents import MultiAgentOrchestrator
+
+
+CUSTOMER_HEADERS = {"Authorization": "Bearer demo-customer-token"}
+ADMIN_HEADERS = {"Authorization": "Bearer demo-admin-token"}
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+async def client():
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+        yield async_client
+
+
+@pytest.mark.anyio
+async def test_supervisor_catalog_and_role_capabilities(client) -> None:
+    assert (await client.get("/health")).status_code == 200
+    catalog = (await client.get("/agents")).json()
+    assert catalog["topology"] == "supervisor-worker-dag"
+    assert catalog["max_rounds"] == 3
+    assert catalog["max_tokens"] == 128000
+    agents = catalog["agents"]
+    assert agents["knowledge_agent"]["tools"] == ["search_knowledge"]
+    assert agents["order_agent"]["tools"] == ["get_owned_order"]
+    assert agents["refund_agent"]["tools"] == ["prepare_refund", "submit_refund"]
+    assert all(agent["system_prompt"] for agent in agents.values())
+
+
+@pytest.mark.anyio
+async def test_order_flow_uses_supervisor_and_owned_tool(client) -> None:
+    response = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-order", "message": "帮我查订单1001的物流"})
+    body = response.json()
+    assert response.status_code == 200
+    assert body["agent"] == "order_agent"
+    assert body["rounds"] == 1
+    assert "运输中" in body["reply"]
+    assert body["tool_calls"][0]["name"] == "get_owned_order"
+    assert any("supervisor -> order_agent" in item for item in body["trace"])
+    assert (await client.get("/sessions/flow-order", headers=CUSTOMER_HEADERS)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_verified_owner_can_receive_full_order_without_broadcasting_it_to_trace(client) -> None:
+    full = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-order-full", "message": "显示订单1001的完整订单信息"})
+    body = full.json()
+    assert full.status_code == 200
+    assert "智能客服服务" in body["reply"]
+    assert "上海市浦东新区" in body["reply"]
+    # The public execution trace contains only the worker summary, not the full address-bearing order object.
+    assert "address" not in str(body["tool_calls"])
+    assert "上海市浦东新区" not in str(body["tool_calls"])
+
+    product = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-order-product", "message": "订单1001购买的是什么"})
+    assert "智能客服服务" in product.json()["reply"]
+
+    quantity = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-order-quantity", "message": "订单1001购买数量是多少"})
+    assert "购买数量为 1 件" in quantity.json()["reply"]
+
+
+@pytest.mark.anyio
+async def test_refund_confirmation_is_a_closed_idempotent_workflow(client) -> None:
+    first = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-refund", "message": "订单1002可以退款吗"})
+    assert first.status_code == 200
+    assert first.json()["requires_confirmation"] is True
+    assert first.json()["termination_reason"] == "needs_confirmation"
+    assert first.json()["rounds"] == 2
+
+    confirmed = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-refund", "message": "确认"})
+    body = confirmed.json()
+    assert confirmed.status_code == 200
+    assert body["status"] == "finish"
+    assert any(call["name"] == "submit_refund" for call in body["tool_calls"])
+    assert "退款申请已提交" in body["reply"]
+
+
+@pytest.mark.anyio
+async def test_explicit_exit_and_handoff(client) -> None:
+    exit_response = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-exit", "message": "exit"})
+    assert exit_response.json()["termination_reason"] == "explicit_exit"
+
+    handoff = await client.post("/chat", headers=CUSTOMER_HEADERS, json={"session_id": "flow-handoff", "message": "我要人工客服"})
+    assert handoff.status_code == 200
+    assert handoff.json()["agent"] == "handoff_agent"
+    assert any(call["name"] == "open_handoff_ticket" for call in handoff.json()["tool_calls"])
+
+
+@pytest.mark.anyio
+async def test_write_api_needs_auth_and_idempotency(client) -> None:
+    payload = {"doc_no": f"KB-{uuid.uuid4().hex[:8]}", "title": "临时规则", "category": "测试", "content": "测试内容"}
+    assert (await client.post("/db/knowledge", json=payload)).status_code == 401
+    key = f"test-key-{uuid.uuid4()}"
+    headers = {**ADMIN_HEADERS, "Idempotency-Key": key}
+    first = await client.post("/db/knowledge", headers=headers, json=payload)
+    second = await client.post("/db/knowledge", headers=headers, json=payload)
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["id"] == second.json()["id"]
+
+
+@pytest.mark.anyio
+async def test_rag_and_admin_data_access(client) -> None:
+    assert (await client.get("/db/orders", headers=CUSTOMER_HEADERS)).status_code == 403
+    order = await client.get("/db/orders/1001", headers=CUSTOMER_HEADERS)
+    assert order.status_code == 200
+    assert "address" not in order.json()
+    assert order.json()["quantity"] == 1
+    knowledge = await client.get("/db/knowledge/search", headers=CUSTOMER_HEADERS, params={"q": "退款政策"})
+    assert knowledge.status_code == 200
+    assert knowledge.json()[0]["doc_no"] == "KB-REFUND-001"
+    evaluation = await client.get("/eval/retrieval", params={"k": 3})
+    assert evaluation.status_code == 200
+
+
+def test_durable_conversation_summary_is_available_to_supervisor() -> None:
+    class ContextMemory:
+        def __init__(self) -> None:
+            self.task_state: dict[str, dict[str, str]] = {}
+
+        def add(self, session_id: str, role: str, content: str) -> None:
+            pass
+
+        def get_task_state(self, session_id: str) -> dict[str, str]:
+            return self.task_state.get(session_id, {})
+
+        def set_task_state(self, session_id: str, state: dict[str, str]) -> None:
+            self.task_state[session_id] = state
+
+        def context(self, session_id: str, user_id: str) -> dict[str, object]:
+            return {"summary": "较早对话：用户咨询过退款流程，联系电话为13800000000。"}
+
+    class RecordingLLM:
+        available = False
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> None:
+            self.calls.append((system_prompt, message))
+            return None
+
+    llm = RecordingLLM()
+    orchestrator = MultiAgentOrchestrator(memory=ContextMemory(), llm=llm)
+    orchestrator.chat("summary-test", "退款政策是什么？", "demo-user", "CUST-001")
+
+    supervisor_view = json.loads(llm.calls[0][1])
+    assert supervisor_view["conversation_summary"] == "较早对话：用户咨询过退款流程，联系电话为[REDACTED]。"

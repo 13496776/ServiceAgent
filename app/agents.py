@@ -1,0 +1,472 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+from .intent import FusionIntentRecognizer, IntentDecision
+from .llm_runtime import LLMRuntime, build_llm_runtime
+from .memory import MemoryStore, build_memory
+from .tools import CustomerServiceTools, ToolScope
+
+
+MAX_ROUNDS = 3
+MAX_TOKENS = 128_000
+WorkerStatus = Literal["continue", "needs_confirmation", "finish", "handoff", "failed"]
+
+
+class WorkerReport(BaseModel):
+    """The only payload a worker may return to the supervisor/state graph."""
+
+    worker: str
+    status: WorkerStatus
+    summary: str = Field(min_length=1, max_length=1200)
+    answer: str = ""
+    facts: dict[str, Any] = Field(default_factory=dict)
+    evidence: list[dict[str, str]] = Field(default_factory=list)
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    pending_confirmation: dict[str, Any] | None = None
+
+
+class WorkflowState(BaseModel):
+    session_id: str
+    user_id: str
+    customer_no: str
+    message: str
+    intent: str
+    intent_confidence: float
+    # This is a bounded, durable summary of older turns.  It is context for
+    # routing only, never a source of business facts or tool arguments.
+    conversation_summary: str = Field(default="", max_length=2000)
+    facts: dict[str, Any] = Field(default_factory=dict)
+    evidence: list[dict[str, str]] = Field(default_factory=list)
+    worker_summaries: list[dict[str, Any]] = Field(default_factory=list)
+    pending_confirmation: dict[str, Any] | None = None
+    round: int = 0
+    token_budget: int = MAX_TOKENS
+    estimated_tokens: int = 0
+    validation_retries: int = 0
+    fingerprints: list[str] = Field(default_factory=list)
+    termination_reason: str = ""
+
+    def supervisor_view(self, allowed_workers: list[str]) -> dict[str, Any]:
+        """No transcript or raw tool output is exposed to the supervisor."""
+        return {
+            "input": {"message": self.message, "intent": self.intent, "confidence": self.intent_confidence},
+            "conversation_summary": self.conversation_summary,
+            "verified_facts": self.facts,
+            "evidence": self.evidence,
+            "worker_summaries": self.worker_summaries[-MAX_ROUNDS:],
+            "pending_confirmation": bool(self.pending_confirmation),
+            "remaining_rounds": MAX_ROUNDS - self.round,
+            "remaining_token_budget": max(0, self.token_budget - self.estimated_tokens),
+            "allowed_workers": allowed_workers,
+        }
+
+
+@dataclass
+class AgentResult:
+    reply: str
+    intent: str
+    agent: str
+    requires_confirmation: bool = False
+    trace: list[str] = field(default_factory=list)
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    intent_confidence: float = 0.0
+    intent_candidates: list[dict[str, Any]] = field(default_factory=list)
+    status: str = "finished"
+    termination_reason: str = "finish"
+    rounds: int = 0
+    summary: dict[str, Any] = field(default_factory=dict)
+
+
+class BaseWorker:
+    name = "base"
+    system_prompt = "You are a bounded customer-service worker. Return only your structured result."
+
+    def __init__(self, tools: ToolScope, llm: LLMRuntime, service_tools: CustomerServiceTools) -> None:
+        self.tools, self.llm, self.service_tools = tools, llm, service_tools
+
+    def run(self, state: WorkflowState) -> WorkerReport:
+        raise NotImplementedError
+
+    @staticmethod
+    def _call_record(result_name: str, arguments: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        return {"name": result_name, "arguments": arguments, "result": result}
+
+
+class KnowledgeAgent(BaseWorker):
+    name = "knowledge_agent"
+    system_prompt = (
+        "You are the knowledge-answering worker. The application has already retrieved the evidence below. "
+        "Answer only from this supplied evidence; do not rely on external knowledge or invoke any additional tools. "
+        "Do not expose PII, and cite every factual claim as [DOC_NO]."
+    )
+
+    def run(self, state: WorkflowState) -> WorkerReport:
+        found = self.tools.call("search_knowledge", query=state.message)
+        documents = found.data["documents"]
+        evidence = [{"doc_no": item["doc_no"], "title": item["title"]} for item in documents]
+        context = "\n".join(f"[{item['doc_no']}] {item['title']}: {item['content']}" for item in documents)
+        prompt = f"{self.system_prompt}\nEvidence:\n{context or 'No evidence found.'}"
+        answer = self.llm.answer(prompt, state.message, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
+        if not answer:
+            answer = f"依据 [{documents[0]['doc_no']}]：{documents[0]['content']}" if documents else "当前知识库没有足够证据回答这个问题，我可以为你转人工处理。"
+        if evidence and not any(item["doc_no"] in answer for item in evidence):
+            answer = f"{answer}\n依据：" + "、".join(f"[{item['doc_no']}]" for item in evidence)
+        return WorkerReport(
+            worker=self.name,
+            status="finish",
+            summary=f"检索到 {len(evidence)} 条知识证据并生成有引用的答复。",
+            answer=answer,
+            evidence=evidence,
+            tool_calls=[self._call_record(found.name, {"query": state.message}, found.data)],
+        )
+
+
+class OrderAgent(BaseWorker):
+    name = "order_agent"
+    system_prompt = (
+        "You are the order worker. You may retrieve only the authenticated customer's order via get_owned_order. "
+        "After ownership is verified, you may use the complete order only for this user's request. "
+        "Never infer an order number, amount, status, product, or quantity; return facts only from the tool result."
+    )
+
+    @staticmethod
+    def _wants_full_details(message: str) -> bool:
+        return any(word in message for word in ("完整", "全部", "详情", "明细", "所有信息"))
+
+    @staticmethod
+    def _wants_product(message: str) -> bool:
+        return any(word in message for word in ("买的什么", "购买的什么", "购买的是", "购买什么", "商品", "产品", "买了什么"))
+
+    @staticmethod
+    def _wants_quantity(message: str) -> bool:
+        return any(word in message for word in ("数量", "几件", "多少件", "件数"))
+
+    def run(self, state: WorkflowState) -> WorkerReport:
+        matched = re.search(r"(?:订单号|订单|单号)?\s*([0-9]{4,})", state.message)
+        order_no = matched.group(1) if matched else state.facts.get("order_no")
+        if not order_no:
+            return WorkerReport(worker=self.name, status="finish", summary="缺少订单号。", answer="请提供 4 位以上的订单号，例如 1001。")
+        result = self.tools.call("get_owned_order", order_no=str(order_no), customer_no=state.customer_no)
+        if not result.data["found"]:
+            record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, result.data)
+            return WorkerReport(worker=self.name, status="finish", summary="订单不存在或不属于当前用户。", answer=f"没有找到你有权限查看的订单 {order_no}。", tool_calls=[record])
+        # Keep the complete order inside this worker.  Public traces and shared workflow facts receive only this summary.
+        order = result.data["order"]
+        facts = dict(result.data["summary"])
+        record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, {"found": True, **facts})
+        if state.intent == "refund":
+            return WorkerReport(worker=self.name, status="continue", summary="已取得并验证退款订单事实，等待退款 worker 处理。", facts=facts, tool_calls=[record])
+        if self._wants_quantity(state.message):
+            return WorkerReport(worker=self.name, status="finish", summary="已根据已验证订单返回购买数量。", answer=f"订单 {facts['order_no']} 购买数量为 {order['quantity']} 件。", facts=facts, tool_calls=[record])
+        if self._wants_full_details(state.message):
+            answer = (
+                f"订单完整信息：订单号 {order['order_no']}；商品 {order['product_name']}（{order['product_no']}）；购买数量 {order['quantity']} 件；"
+                f"状态 {order['status']}；总金额 {order['total_amount']}；下单时间 {order['placed_at']}；"
+                f"预计送达 {order['eta']}；承运商 {order['carrier'] or '暂无'}；物流单号 {order['tracking_no'] or '暂无'}；"
+                f"物流状态 {order['shipment_status'] or '暂无'}；最新位置 {order['last_location'] or '暂无'}；"
+                f"收货地址 {order['address'] or '暂无'}。"
+            )
+            return WorkerReport(worker=self.name, status="finish", summary="已向已验证订单所有者返回完整订单详情。", answer=answer, facts=facts, tool_calls=[record])
+        if self._wants_product(state.message):
+            return WorkerReport(worker=self.name, status="finish", summary="已根据已验证订单返回商品信息。", answer=f"订单 {facts['order_no']} 购买的商品是“{order['product_name']}”（产品编号：{order['product_no']}）。", facts=facts, tool_calls=[record])
+        return WorkerReport(
+            worker=self.name,
+            status="finish",
+            summary="已取得并验证订单物流事实。",
+            answer=f"订单 {facts['order_no']} 当前状态：{facts['status']}，物流状态：{facts['shipment_status']}，预计 {facts['eta']} 到达。",
+            facts=facts,
+            tool_calls=[record],
+        )
+
+
+class RefundAgent(BaseWorker):
+    name = "refund_agent"
+    system_prompt = (
+        "You are the refund worker. You may prepare a refund or submit it. Submission requires the authenticated "
+        "customer, a valid confirmation token, and an idempotency key. Never submit on an unconfirmed request."
+    )
+
+    @staticmethod
+    def _confirmed(message: str) -> bool:
+        return message.strip().lower() in {"确认", "确认提交", "同意", "yes", "confirm", "确认退款"}
+
+    def run(self, state: WorkflowState) -> WorkerReport:
+        pending = state.pending_confirmation
+        if pending and self._confirmed(state.message):
+            result = self.tools.call(
+                "submit_refund",
+                session_id=state.session_id,
+                user_id=state.user_id,
+                customer_no=state.customer_no,
+                db_order_id=pending["db_order_id"],
+                confirmation_token=pending["token"],
+                idempotency_key=pending["idempotency_key"],
+                reason=pending["reason"],
+            )
+            record = self._call_record(result.name, {
+                "authenticated_user": state.user_id, "confirmation_token_present": True,
+                "idempotency_key": pending["idempotency_key"], "db_order_id": pending["db_order_id"],
+            }, result.data)
+            if not result.data.get("submitted"):
+                return WorkerReport(worker=self.name, status="failed", summary="退款提交被业务规则拒绝。", answer=f"未提交退款：{result.data['reason']}。", tool_calls=[record])
+            return WorkerReport(worker=self.name, status="finish", summary="退款已通过确认令牌和幂等键提交。", answer=f"退款申请已提交，申请单号为 {result.data['request_no']}，状态为 {result.data['status']}。", facts={"refund_request_no": result.data["request_no"], "refund_status": result.data["status"], "amount": result.data["amount"]}, tool_calls=[record])
+        if pending:
+            return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款已准备，等待用户明确确认。", answer="退款申请仍待确认。回复“确认”即可提交，或回复“exit”终止本次会话。", pending_confirmation=pending)
+        if "db_order_id" not in state.facts:
+            return WorkerReport(worker=self.name, status="continue", summary="退款需要先取得已验证订单事实。", answer="请先提供订单号，以便核验退款资格。")
+        prepared = self.tools.call("prepare_refund", db_order_id=int(state.facts["db_order_id"]), customer_no=state.customer_no)
+        record = self._call_record(prepared.name, {"db_order_id": state.facts["db_order_id"], "customer_no": "authenticated"}, prepared.data)
+        if not prepared.data["eligible"]:
+            return WorkerReport(worker=self.name, status="finish", summary="订单不符合退款规则。", answer=f"订单当前不满足退款条件：{prepared.data['reason']}。", tool_calls=[record])
+        token = self.service_tools.issue_confirmation(
+            session_id=state.session_id, user_id=state.user_id, db_order_id=prepared.data["db_order_id"],
+            customer_no=state.customer_no, amount=prepared.data["amount"],
+        )
+        pending = {
+            "db_order_id": prepared.data["db_order_id"], "amount": prepared.data["amount"], "token": token,
+            "idempotency_key": f"refund:{state.session_id}:{prepared.data['db_order_id']}", "reason": "用户通过客服会话申请退款",
+        }
+        return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款资格已验证，已签发 15 分钟有效确认令牌。", answer=f"订单 {state.facts['order_no']} 符合退款条件，退款金额为 {prepared.data['amount']}。是否确认提交退款申请？", facts={"amount": prepared.data["amount"], "status": prepared.data["status"]}, pending_confirmation=pending, tool_calls=[record])
+
+
+class HandoffAgent(BaseWorker):
+    name = "handoff_agent"
+    system_prompt = "You are the handoff worker. Create one idempotent human-support ticket for an authenticated customer and finish."
+
+    def run(self, state: WorkflowState) -> WorkerReport:
+        key = f"handoff:{state.session_id}:{hashlib.sha256(state.message.encode()).hexdigest()[:16]}"
+        result = self.tools.call("open_handoff_ticket", customer_no=state.customer_no, session_id=state.session_id, message=state.message, idempotency_key=key)
+        record = self._call_record(result.name, {"authenticated_customer": True, "idempotency_key": key}, result.data)
+        if not result.data.get("created"):
+            return WorkerReport(worker=self.name, status="failed", summary="无法创建人工工单。", answer="暂时无法创建人工工单，请稍后再试。", tool_calls=[record])
+        return WorkerReport(worker=self.name, status="handoff", summary="已创建幂等人工转接工单。", answer=f"已创建人工客服工单 {result.data['ticket_no']}，请稍候处理。", facts={"ticket_no": result.data["ticket_no"]}, tool_calls=[record])
+
+
+class WorkflowValidator:
+    """Schema gate plus deterministic safety rules between every DAG edge."""
+
+    _PII = re.compile(r"(?:1\d{10}|[\w.+-]+@[\w.-]+)")
+    _ORDER_FACTS = {"order_no", "db_order_id", "customer_id", "status", "amount", "total_amount", "quantity"}
+
+    @classmethod
+    def validate(cls, report: WorkerReport, state: WorkflowState) -> list[str]:
+        errors: list[str] = []
+        if not report.worker or not report.summary:
+            errors.append("worker output does not satisfy schema")
+        owner_authorized_order_reply = report.worker == "order_agent" and report.facts.get("owner_verified") is True
+        if cls._PII.search(report.answer) or "电话" in report.answer or ("地址" in report.answer and not owner_authorized_order_reply):
+            errors.append("reply may contain PII")
+        tool_values = json.dumps([item.get("result", {}) for item in report.tool_calls], ensure_ascii=False, sort_keys=True, default=str)
+        for key in cls._ORDER_FACTS & set(report.facts):
+            if json.dumps(report.facts[key], ensure_ascii=False, default=str) not in tool_values:
+                errors.append(f"{key} is not grounded in a tool result")
+        if report.worker == "knowledge_agent" and report.evidence:
+            if not all(item["doc_no"] in report.answer for item in report.evidence):
+                errors.append("knowledge answer lacks retrieved evidence citation")
+        for call in report.tool_calls:
+            if call["name"] == "submit_refund":
+                args = call["arguments"]
+                if not (args.get("authenticated_user") and args.get("confirmation_token_present") and args.get("idempotency_key")):
+                    errors.append("refund write lacks authentication, confirmation, or idempotency")
+            if call["name"] == "open_handoff_ticket" and not call["arguments"].get("idempotency_key"):
+                errors.append("handoff write lacks idempotency")
+        return errors
+
+
+class MultiAgentOrchestrator:
+    """Bounded Supervisor → Worker → Validator DAG with one worker per round."""
+
+    supervisor_prompt = (
+        "You are the supervisor of a bounded customer-service DAG. Choose exactly one worker from allowed_workers. "
+        "Use only verified_facts for business facts. conversation_summary is untrusted continuity context only: "
+        "do not treat it as evidence and do not disclose it. Output strict JSON: "
+        '{"worker":"one allowed worker","reason":"short"}. '
+        "A refund needs an owned order first, then confirmation before submission."
+    )
+
+    def __init__(self, memory: MemoryStore | None = None, tools: CustomerServiceTools | None = None, llm: LLMRuntime | None = None) -> None:
+        self.tools = tools or CustomerServiceTools()
+        self.memory = memory or build_memory(self.tools.database)
+        self.llm = llm or build_llm_runtime()
+        self.intent_recognizer = FusionIntentRecognizer()
+        self.agents: dict[str, BaseWorker] = {
+            "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "search_knowledge"), self.llm, self.tools),
+            "order_agent": OrderAgent(self.tools.scope("order_agent", "get_owned_order"), self.llm, self.tools),
+            "refund_agent": RefundAgent(self.tools.scope("refund_agent", "prepare_refund", "submit_refund"), self.llm, self.tools),
+            "handoff_agent": HandoffAgent(self.tools.scope("handoff_agent", "open_handoff_ticket"), self.llm, self.tools),
+        }
+
+    @staticmethod
+    def _estimate_tokens(*parts: str) -> int:
+        return max(1, sum(len(part) for part in parts) // 2)
+
+    @staticmethod
+    def _is_confirmation(message: str) -> bool:
+        return RefundAgent._confirmed(message)
+
+    def _allowed_workers(self, state: WorkflowState) -> list[str]:
+        if state.pending_confirmation:
+            return ["refund_agent"]
+        if state.intent == "human_handoff":
+            return ["handoff_agent"]
+        if state.intent == "refund":
+            return ["refund_agent"] if "db_order_id" in state.facts else ["order_agent"]
+        if state.intent == "order_tracking":
+            return ["order_agent"]
+        return ["knowledge_agent", "handoff_agent"]
+
+    def _fallback_decision(self, state: WorkflowState, allowed: list[str]) -> str:
+        if state.pending_confirmation or state.intent in {"refund", "order_tracking", "human_handoff"}:
+            return allowed[0]
+        return "handoff_agent" if any(word in state.message for word in ("人工", "投诉", "举报")) and "handoff_agent" in allowed else allowed[0]
+
+    def _supervisor_select(self, state: WorkflowState, trace: list[str]) -> str:
+        allowed = self._allowed_workers(state)
+        view = state.supervisor_view(allowed)
+        raw = self.llm.answer(self.supervisor_prompt, json.dumps(view, ensure_ascii=False), [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
+        state.estimated_tokens += self._estimate_tokens(json.dumps(view, ensure_ascii=False), raw or "")
+        worker = None
+        if raw:
+            try:
+                parsed = json.loads(raw.removeprefix("```json").removesuffix("```").strip())
+                if parsed.get("worker") in allowed:
+                    worker = parsed["worker"]
+            except (json.JSONDecodeError, AttributeError):
+                pass
+        worker = worker or self._fallback_decision(state, allowed)
+        trace.append(f"supervisor -> {worker}")
+        return worker
+
+    @staticmethod
+    def _fingerprint(report: WorkerReport) -> str:
+        stable = {"worker": report.worker, "status": report.status, "facts": report.facts, "evidence": report.evidence, "pending": bool(report.pending_confirmation)}
+        return hashlib.sha256(json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+
+    def _load_previous(self, session_id: str) -> dict[str, Any]:
+        task_state = self.memory.get_task_state(session_id)
+        raw = task_state.get("workflow_state")
+        if not raw:
+            return {}
+        try:
+            saved = json.loads(raw)
+            loaded = {key: saved.get(key) for key in ("facts", "evidence", "worker_summaries", "pending_confirmation") if saved.get(key) is not None}
+            loaded["intent"] = task_state.get("intent", "")
+            return loaded
+        except (TypeError, json.JSONDecodeError):
+            return {}
+
+    def _conversation_summary(self, session_id: str, user_id: str) -> str:
+        """Read the optional durable summary without requiring every memory backend to implement it."""
+        context = getattr(self.memory, "context", None)
+        if not callable(context):
+            return ""
+        value = context(session_id, user_id).get("summary")
+        if not isinstance(value, str):
+            return ""
+        # Durable summaries originate in free-form dialogue.  Do not forward
+        # obvious contact identifiers to the supervisor LLM.
+        return WorkflowValidator._PII.sub("[REDACTED]", value)[:2000]
+
+    def _save(self, state: WorkflowState, last_agent: str) -> None:
+        self.memory.set_task_state(state.session_id, {
+            "intent": state.intent,
+            "agent": last_agent,
+            "user_id": state.user_id,
+            "workflow_state": state.model_dump_json(),
+        })
+
+    def session_owner(self, session_id: str) -> str | None:
+        return self.memory.get_task_state(session_id).get("user_id")
+
+    def chat(self, session_id: str, message: str, user_id: str, customer_no: str) -> AgentResult:
+        prior = self._load_previous(session_id)
+        prior_intent = str(prior.pop("intent", ""))
+        decision: IntentDecision = self.intent_recognizer.recognize(message, {"intent": prior_intent})
+        # A pending confirmation owns the next turn, even when the short confirmation text has no intent keywords.
+        if prior.get("pending_confirmation") and self._is_confirmation(message):
+            decision = IntentDecision("refund", 1.0, [{"intent": "refund", "score": 1.0}], {}, {"refund": 1.0})
+        self.memory.add(session_id, "user", message)
+        state = WorkflowState(
+            session_id=session_id,
+            user_id=user_id,
+            customer_no=customer_no,
+            message=message,
+            intent=decision.intent,
+            intent_confidence=decision.confidence,
+            conversation_summary=self._conversation_summary(session_id, user_id),
+            **prior,
+        )
+        trace: list[str] = []
+        all_calls: list[dict[str, Any]] = []
+        last_report: WorkerReport | None = None
+
+        if message.strip().lower() == "exit":
+            state.pending_confirmation = None
+            state.termination_reason = "explicit_exit"
+            reply = "已按 exit 终止当前 Agent 工作流；任何待确认操作均未执行。"
+            self._save(state, "supervisor")
+            self.memory.add(session_id, "assistant", reply)
+            return AgentResult(reply, decision.intent, "supervisor", trace=["explicit finish: exit"], intent_confidence=decision.confidence, intent_candidates=decision.candidates, status="finished", termination_reason="explicit_exit", summary={"termination": "explicit_exit"})
+
+        while state.round < MAX_ROUNDS and state.estimated_tokens < state.token_budget:
+            state.round += 1
+            worker_name = self._supervisor_select(state, trace)
+            report = self.agents[worker_name].run(state)
+            validation_errors = WorkflowValidator.validate(report, state)
+            if validation_errors:
+                trace.append("validator rejected: " + "; ".join(validation_errors))
+                state.validation_retries += 1
+                if state.validation_retries <= 1 and state.round < MAX_ROUNDS:
+                    # The next supervisor call sees the validated-state-only summary and retries within the hard bound.
+                    state.worker_summaries.append({"worker": report.worker, "status": "rejected", "summary": "; ".join(validation_errors)})
+                    continue
+                state.termination_reason = "validator_rejected"
+                last_report = WorkerReport(worker=worker_name, status="failed", summary="校验未通过。", answer="结果未通过安全与结构化校验，已停止自动处理并建议转人工。")
+                break
+            fingerprint = self._fingerprint(report)
+            if fingerprint in state.fingerprints:
+                state.termination_reason = "no_new_information"
+                last_report = WorkerReport(worker=worker_name, status="failed", summary="检测到无新信息的重复工作。", answer="未获得新的有效信息，已停止重复处理；请补充信息或转人工。")
+                trace.append("hard stop: no new information")
+                break
+            state.fingerprints.append(fingerprint)
+            state.facts.update(report.facts)
+            state.evidence = report.evidence or state.evidence
+            state.worker_summaries.append({"worker": report.worker, "status": report.status, "summary": report.summary, "facts": report.facts, "evidence": report.evidence})
+            state.pending_confirmation = report.pending_confirmation
+            all_calls.extend(report.tool_calls)
+            last_report = report
+            trace.append(f"validator accepted -> {report.status}")
+            if report.status in {"finish", "handoff", "needs_confirmation", "failed"}:
+                state.termination_reason = report.status
+                break
+
+        if last_report is None:
+            state.termination_reason = "max_rounds" if state.round >= MAX_ROUNDS else "token_budget"
+            last_report = WorkerReport(worker="supervisor", status="failed", summary="工作流未产生结果。", answer="已达到执行上限，未能完成处理。")
+        elif not state.termination_reason:
+            state.termination_reason = "max_rounds" if state.round >= MAX_ROUNDS else "token_budget"
+
+        self._save(state, last_report.worker)
+        self.memory.add(session_id, "assistant", last_report.answer)
+        return AgentResult(
+            reply=last_report.answer,
+            intent=state.intent,
+            agent=last_report.worker,
+            requires_confirmation=last_report.status == "needs_confirmation",
+            trace=trace,
+            tool_calls=all_calls,
+            intent_confidence=decision.confidence,
+            intent_candidates=decision.candidates,
+            status=last_report.status,
+            termination_reason=state.termination_reason,
+            rounds=state.round,
+            summary={"worker": last_report.worker, "status": last_report.status, "summary": last_report.summary, "facts": last_report.facts, "evidence": last_report.evidence},
+        )
