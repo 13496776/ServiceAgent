@@ -2,6 +2,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+if TYPE_CHECKING:
+    from .llm_runtime import LLMRuntime
 
 
 @dataclass
@@ -11,6 +17,15 @@ class IntentDecision:
     candidates: list[dict[str, float]]
     entities: dict[str, str]
     signals: dict[str, float]
+
+
+class LLMIntentPayload(BaseModel):
+    """The constrained LLM result used before worker routing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    intent: Literal["human_handoff", "order_tracking", "refund", "account", "technical_support", "knowledge"]
+    order_no: str | None = None
 
 
 class FusionIntentRecognizer:
@@ -25,7 +40,32 @@ class FusionIntentRecognizer:
         "knowledge": ("政策", "规则", "说明", "怎么", "如何"),
     }
 
-    def recognize(self, message: str, task_state: dict[str, str] | None = None) -> IntentDecision:
+    _LLM_PROMPT = (
+        "Classify this customer-service message. Return strict JSON only: "
+        '{"intent":"one of human_handoff, order_tracking, refund, account, technical_support, knowledge",'
+        '"order_no":"a 4+ digit order number from the message, or null"}. '
+        "Do not infer an order number that is absent."
+    )
+
+    def recognize(self, message: str, task_state: dict[str, str] | None = None, llm: "LLMRuntime | None" = None) -> IntentDecision:
+        fallback = self._rule_decision(message, task_state)
+        if not llm or not llm.available:
+            return fallback
+        raw = llm.answer(self._LLM_PROMPT, message, [], max_tokens=200)
+        if not raw:
+            return fallback
+        try:
+            parsed = LLMIntentPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
+            entities = dict(fallback.entities)
+            if parsed.order_no and re.fullmatch(r"[0-9]{4,}", parsed.order_no):
+                entities["order_no"] = parsed.order_no
+            candidates = [{"intent": parsed.intent, "score": 1.0}]
+            candidates.extend(candidate for candidate in fallback.candidates if candidate["intent"] != parsed.intent)
+            return IntentDecision(parsed.intent, 1.0, candidates, entities, {**fallback.signals, "llm": 1.0})
+        except (AttributeError, ValidationError):
+            return fallback
+
+    def _rule_decision(self, message: str, task_state: dict[str, str] | None = None) -> IntentDecision:
         scores = {intent: 0.0 for intent in self.RULES}
         lowered = message.lower()
         for intent, keywords in self.RULES.items():
@@ -34,7 +74,7 @@ class FusionIntentRecognizer:
         entities: dict[str, str] = {}
         order_match = re.search(r"(?:订单号|订单|单号)?\s*([0-9]{4,})", message)
         if order_match:
-            entities["order_id"] = order_match.group(1)
+            entities["order_no"] = order_match.group(1)
             scores["order_tracking"] += 2.0
             if any(word in message for word in ("退款", "退货")):
                 scores["refund"] += 2.0
@@ -42,8 +82,8 @@ class FusionIntentRecognizer:
         # The previous unfinished task is a separate context channel, not a hard rule.
         if task_state and task_state.get("intent") in scores:
             scores[task_state["intent"]] += 0.5
-        if task_state and task_state.get("order_id") and any(word in message for word in ("这个", "它", "退款", "物流")):
-            entities.setdefault("order_id", task_state["order_id"])
+        if task_state and task_state.get("order_no") and any(word in message for word in ("这个", "它", "退款", "物流")):
+            entities.setdefault("order_no", task_state["order_no"])
             scores["order_tracking"] += 0.8
 
         if not any(scores.values()):
@@ -52,7 +92,7 @@ class FusionIntentRecognizer:
         best, best_score = ranked[0]
         # An explicit refund request with an order id is a more specific workflow
         # than generic order tracking, including when lexical scores tie.
-        if "order_id" in entities and any(word in message for word in ("退款", "退货", "取消订单")):
+        if "order_no" in entities and any(word in message for word in ("退款", "退货", "取消订单")):
             best, best_score = "refund", scores["refund"]
             ranked = sorted(scores.items(), key=lambda item: (item[0] == "refund", item[1]), reverse=True)
         total = sum(scores.values()) or 1.0

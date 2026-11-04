@@ -48,6 +48,7 @@ class WorkflowState(BaseModel):
     message: str
     intent: str
     intent_confidence: float
+    entities: dict[str, str] = Field(default_factory=dict)
     # This is a bounded, durable summary of older turns.  It is context for
     # routing only, never a source of business facts or tool arguments.
     conversation_summary: str = Field(default="", max_length=2000)
@@ -153,38 +154,18 @@ class OrderAgent(BaseWorker):
         "placed_at", "eta", "carrier", "tracking_no", "shipment_status", "last_location", "address",
     })
 
-    @staticmethod
-    def _wants_full_details(message: str) -> bool:
-        return any(word in message for word in ("完整", "全部", "详情", "明细", "所有信息"))
-
-    @staticmethod
-    def _wants_product(message: str) -> bool:
-        return any(word in message for word in ("买的什么", "购买的什么", "购买的是", "购买什么", "商品", "产品", "买了什么"))
-
-    @staticmethod
-    def _wants_quantity(message: str) -> bool:
-        return any(word in message for word in ("数量", "几件", "多少件", "件数"))
-
     @classmethod
     def _authorized_context(cls, order: dict[str, Any]) -> dict[str, Any]:
         """Remove identity fields that are irrelevant to an order answer before calling the LLM."""
         return {key: order[key] for key in cls._CONTEXT_FIELDS if key in order}
 
-    def _fallback_answer(self, message: str, order: dict[str, Any], facts: dict[str, Any]) -> str:
+    def _fallback_answer(self, order: dict[str, Any], facts: dict[str, Any]) -> str:
         """Keep the demo usable without an LLM or when a model response is malformed."""
-        if self._wants_quantity(message):
-            return f"订单 {facts['order_no']} 购买数量为 {order['quantity']} 件。"
-        if self._wants_full_details(message):
-            return (
-                f"订单完整信息：订单号 {order['order_no']}；商品 {order['product_name']}（{order['product_no']}）；购买数量 {order['quantity']} 件；"
-                f"状态 {order['status']}；总金额 {order['total_amount']}；下单时间 {order['placed_at']}；"
-                f"预计送达 {order['eta']}；承运商 {order['carrier'] or '暂无'}；物流单号 {order['tracking_no'] or '暂无'}；"
-                f"物流状态 {order['shipment_status'] or '暂无'}；最新位置 {order['last_location'] or '暂无'}；"
-                f"收货地址 {order['address'] or '暂无'}。"
-            )
-        if self._wants_product(message):
-            return f"订单 {facts['order_no']} 购买的商品是“{order['product_name']}”（产品编号：{order['product_no']}）。"
-        return f"订单 {facts['order_no']} 当前状态：{facts['status']}，物流状态：{facts['shipment_status']}，预计 {facts['eta']} 到达。"
+        return (
+            f"订单 {facts['order_no']}：商品“{order['product_name']}”（{order['product_no']}），购买数量为 {order['quantity']} 件；"
+            f"订单状态为 {order['status']}，物流状态为 {order['shipment_status'] or '暂无'}，最新位置为 {order['last_location'] or '暂无'}，"
+            f"预计送达 {order['eta'] or '暂无'}，收货地址为 {order['address'] or '暂无'}。"
+        )
 
     def _llm_answer(self, state: WorkflowState, order: dict[str, Any]) -> str | None:
         context = self._authorized_context(order)
@@ -206,28 +187,42 @@ class OrderAgent(BaseWorker):
             return None
 
     def run(self, state: WorkflowState) -> WorkerReport:
-        matched = re.search(r"(?:订单号|订单|单号)?\s*([0-9]{4,})", state.message)
-        order_no = matched.group(1) if matched else state.facts.get("order_no")
+        order_no = state.entities.get("order_no")
         if not order_no:
-            return WorkerReport(worker=self.name, status="finish", summary="缺少订单号。", answer="请提供 4 位以上的订单号，例如 1001。")
+            candidates = self.tools.call("list_owned_orders", customer_no=state.customer_no)
+            count = int(candidates.data["count"])
+            candidate_record = self._call_record(candidates.name, {"customer_no": "authenticated"}, candidates.data)
+            if count == 0:
+                return WorkerReport(worker=self.name, status="finish", summary="当前客户没有订单。", answer="当前账户没有可查询的订单。", tool_calls=[candidate_record])
+            if count > 1:
+                return WorkerReport(
+                    worker=self.name,
+                    status="finish",
+                    summary=f"当前客户有 {count} 笔订单，无法确定目标订单。",
+                    answer=f"你当前有 {count} 笔订单。请提供需要查询的订单号，例如 1001。",
+                    tool_calls=[candidate_record],
+                )
+            order_no = candidates.data["orders"][0]["order_no"]
+        else:
+            candidate_record = None
         result = self.tools.call("get_owned_order", order_no=str(order_no), customer_no=state.customer_no)
         if not result.data["found"]:
             record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, result.data)
-            return WorkerReport(worker=self.name, status="finish", summary="订单不存在或不属于当前用户。", answer=f"没有找到你有权限查看的订单 {order_no}。", tool_calls=[record])
+            return WorkerReport(worker=self.name, status="finish", summary="订单不存在或不属于当前用户。", answer=f"没有找到你有权限查看的订单 {order_no}。", tool_calls=([candidate_record] if candidate_record else []) + [record])
         # Keep the complete order inside this worker. Public traces and shared workflow facts receive only this summary.
         order = result.data["order"]
         facts = dict(result.data["summary"])
         record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, {"found": True, **facts})
         if state.intent == "refund":
             return WorkerReport(worker=self.name, status="continue", summary="已取得并验证退款订单事实，等待退款 worker 处理。", facts=facts, tool_calls=[record])
-        answer = self._llm_answer(state, order) or self._fallback_answer(state.message, order, facts)
+        answer = self._llm_answer(state, order) or self._fallback_answer(order, facts)
         return WorkerReport(
             worker=self.name,
             status="finish",
             summary="已取得并验证订单事实，并根据用户意图生成答复。",
             answer=answer,
             facts=facts,
-            tool_calls=[record],
+            tool_calls=([candidate_record] if candidate_record else []) + [record],
         )
 
 
@@ -343,7 +338,7 @@ class MultiAgentOrchestrator:
         self.intent_recognizer = FusionIntentRecognizer()
         self.agents: dict[str, BaseWorker] = {
             "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "search_knowledge"), self.llm, self.tools),
-            "order_agent": OrderAgent(self.tools.scope("order_agent", "get_owned_order"), self.llm, self.tools),
+            "order_agent": OrderAgent(self.tools.scope("order_agent", "list_owned_orders", "get_owned_order"), self.llm, self.tools),
             "refund_agent": RefundAgent(self.tools.scope("refund_agent", "prepare_refund", "submit_refund"), self.llm, self.tools),
             "handoff_agent": HandoffAgent(self.tools.scope("handoff_agent", "open_handoff_ticket"), self.llm, self.tools),
         }
@@ -433,7 +428,7 @@ class MultiAgentOrchestrator:
     def chat(self, session_id: str, message: str, user_id: str, customer_no: str) -> AgentResult:
         prior = self._load_previous(session_id)
         prior_intent = str(prior.pop("intent", ""))
-        decision: IntentDecision = self.intent_recognizer.recognize(message, {"intent": prior_intent})
+        decision: IntentDecision = self.intent_recognizer.recognize(message, {"intent": prior_intent}, self.llm)
         # A pending confirmation owns the next turn, even when the short confirmation text has no intent keywords.
         if prior.get("pending_confirmation") and self._is_confirmation(message):
             decision = IntentDecision("refund", 1.0, [{"intent": "refund", "score": 1.0}], {}, {"refund": 1.0})
@@ -445,6 +440,7 @@ class MultiAgentOrchestrator:
             message=message,
             intent=decision.intent,
             intent_confidence=decision.confidence,
+            entities=decision.entities,
             conversation_summary=self._conversation_summary(session_id, user_id),
             **prior,
         )

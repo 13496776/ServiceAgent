@@ -7,6 +7,7 @@ import pytest
 from app.main import app
 from app.agents import MultiAgentOrchestrator, OrderAgent, WorkflowState
 from app.database import Database
+from app.intent import FusionIntentRecognizer
 from app.tools import CustomerServiceTools
 
 
@@ -35,7 +36,7 @@ async def test_supervisor_catalog_and_role_capabilities(client) -> None:
     assert catalog["max_tokens"] == 128000
     agents = catalog["agents"]
     assert agents["knowledge_agent"]["tools"] == ["search_knowledge"]
-    assert agents["order_agent"]["tools"] == ["get_owned_order"]
+    assert agents["order_agent"]["tools"] == ["get_owned_order", "list_owned_orders"]
     assert agents["refund_agent"]["tools"] == ["prepare_refund", "submit_refund"]
     assert all(agent["system_prompt"] for agent in agents.values())
 
@@ -151,10 +152,11 @@ def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_
     database = Database(str(tmp_path / "orders.db"))
     tools = CustomerServiceTools(database=database)
     llm = OrderAnswerLLM()
-    agent = OrderAgent(tools.scope("order_agent", "get_owned_order"), llm, tools)
+    agent = OrderAgent(tools.scope("order_agent", "list_owned_orders", "get_owned_order"), llm, tools)
     state = WorkflowState(
         session_id="order-llm", user_id="demo-user", customer_no="CUST-001",
         message="请用一句话说明订单1001目前在哪里", intent="order_tracking", intent_confidence=1.0,
+        entities={"order_no": "1001"},
     )
 
     report = agent.run(state)
@@ -166,6 +168,64 @@ def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_
     assert context["authorized_order"]["order_no"] == "1001"
     assert "customer_no" not in context["authorized_order"]
     assert "address" not in str(report.tool_calls)
+
+
+def test_order_agent_uses_the_only_owned_order_when_order_number_is_omitted(tmp_path) -> None:
+    class NoLLM:
+        available = False
+
+        def answer(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    database = Database(str(tmp_path / "single-order.db"))
+    with database.connection() as conn:
+        conn.execute("DELETE FROM orders WHERE order_no=?", ("1002",))
+    tools = CustomerServiceTools(database=database)
+    agent = OrderAgent(tools.scope("order_agent", "list_owned_orders", "get_owned_order"), NoLLM(), tools)
+    state = WorkflowState(
+        session_id="single-order", user_id="demo-user", customer_no="CUST-001",
+        message="查看当前物流的位置", intent="order_tracking", intent_confidence=1.0,
+    )
+
+    report = agent.run(state)
+
+    assert "上海转运中心" in report.answer
+    assert [call["name"] for call in report.tool_calls] == ["list_owned_orders", "get_owned_order"]
+
+
+def test_order_agent_requests_an_order_number_only_when_owned_orders_are_ambiguous(tmp_path) -> None:
+    class NoLLM:
+        available = False
+
+        def answer(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    database = Database(str(tmp_path / "multiple-orders.db"))
+    tools = CustomerServiceTools(database=database)
+    agent = OrderAgent(tools.scope("order_agent", "list_owned_orders", "get_owned_order"), NoLLM(), tools)
+    state = WorkflowState(
+        session_id="multiple-orders", user_id="demo-user", customer_no="CUST-001",
+        message="查看当前物流的位置", intent="order_tracking", intent_confidence=1.0,
+    )
+
+    report = agent.run(state)
+
+    assert "2 笔订单" in report.answer
+    assert [call["name"] for call in report.tool_calls] == ["list_owned_orders"]
+
+
+def test_intent_recognizer_prefers_a_valid_llm_result_and_keeps_local_order_extraction() -> None:
+    class IntentLLM:
+        available = True
+
+        def answer(self, *args: object, **kwargs: object) -> str:
+            return '{"intent":"order_tracking","order_no":null}'
+
+    decision = FusionIntentRecognizer().recognize("查看订单1001的物流", llm=IntentLLM())
+
+    assert decision.intent == "order_tracking"
+    assert decision.entities["order_no"] == "1001"
+    assert decision.signals["llm"] == 1.0
 
 
 def test_durable_conversation_summary_is_available_to_supervisor() -> None:

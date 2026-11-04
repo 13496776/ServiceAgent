@@ -83,7 +83,7 @@ async def chat(request: ChatRequest, principal: Principal = Depends(current_prin
 
 @app.post("/intent/recognize")
 async def recognize_intent(request: ChatRequest, _: Principal = Depends(current_principal)) -> dict[str, object]:
-    decision = orchestrator.intent_recognizer.recognize(request.message, orchestrator.memory.get_task_state(request.session_id))
+    decision = orchestrator.intent_recognizer.recognize(request.message, orchestrator.memory.get_task_state(request.session_id), orchestrator.llm)
     return {"intent": decision.intent, "confidence": decision.confidence, "candidates": decision.candidates, "entities": decision.entities, "signals": decision.signals}
 
 

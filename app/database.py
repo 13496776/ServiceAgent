@@ -144,6 +144,22 @@ class Database:
             ).fetchone()
             return self.row(row)
 
+    def list_order_candidates_for_customer(self, customer_no: str) -> dict[str, Any]:
+        """Return a customer's order count and small, non-sensitive candidate list."""
+        with self.connection() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) AS total FROM orders o JOIN customers c ON c.id=o.customer_id WHERE c.customer_no=?",
+                (customer_no,),
+            ).fetchone()["total"]
+            rows = conn.execute(
+                "SELECT o.order_no, o.status, o.placed_at, p.name AS product_name "
+                "FROM orders o JOIN customers c ON c.id=o.customer_id "
+                "JOIN products p ON p.id=o.product_id "
+                "WHERE c.customer_no=? ORDER BY o.placed_at DESC, o.id DESC LIMIT 20",
+                (customer_no,),
+            ).fetchall()
+        return {"count": count, "orders": [dict(row) for row in rows]}
+
     def get_order_by_id(self, order_id: int) -> dict[str, Any] | None:
         with self.connection() as conn:
             row = conn.execute(

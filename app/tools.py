@@ -47,6 +47,7 @@ class CustomerServiceTools:
         self._confirmation_secret = os.getenv("CONFIRMATION_TOKEN_SECRET", "development-only-change-me").encode()
         self._registry: dict[str, Callable[..., ToolResult]] = {
             "search_knowledge": self.search_knowledge,
+            "list_owned_orders": self.list_owned_orders,
             "get_owned_order": self.get_owned_order,
             "prepare_refund": self.prepare_refund,
             "submit_refund": self.submit_refund,
@@ -69,6 +70,9 @@ class CustomerServiceTools:
 
     def search_knowledge(self, query: str) -> ToolResult:
         return ToolResult("search_knowledge", self.retriever.search(query))
+
+    def list_owned_orders(self, customer_no: str) -> ToolResult:
+        return ToolResult("list_owned_orders", self.database.list_order_candidates_for_customer(customer_no))
 
     def get_owned_order(self, order_no: str, customer_no: str) -> ToolResult:
         order = self.database.get_order_for_customer(order_no, customer_no)

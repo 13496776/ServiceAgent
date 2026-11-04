@@ -7,11 +7,11 @@
 | Worker | 专属工具 | 职责 |
 |---|---|---|
 | `knowledge_agent` | `search_knowledge` | 只基于 RAG 证据回答，并引用文档编号 |
-| `order_agent` | `get_owned_order` | 仅查询已认证客户自己的订单 |
+| `order_agent` | `list_owned_orders`, `get_owned_order` | 在认证客户的订单集中定位并查询订单 |
 | `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格、签发确认令牌、幂等提交退款 |
 | `handoff_agent` | `open_handoff_ticket` | 幂等创建人工工单 |
 
-订单请求先由意图识别器分类，再由 API 认证层取得客户身份和 `customer_no`。`order_agent` 从消息中取得订单号；缺少订单号时会追问。数据库在同一条联表查询中同时用 `order_no` 与认证客户的 `customer_no` 过滤，只有命中的已授权订单才会提供给 Agent。随后 Agent 将用户意图、原始问题和已授权订单的业务字段交给 LLM，要求返回 `answer` 与 `used_fields` 的严格 JSON；输出无法通过结构校验时回退到确定性答复。LLM 不能执行数据库查询、决定授权范围或收到客户标识字段。完整原始记录不会进入 Supervisor 摘要或公开工具轨迹。`quantity` 为订单必填正整数，历史订单迁移时默认补为 `1`。
+请求先经过 API 认证取得客户身份和 `customer_no`，再由 LLM 优先、规则降级的意图识别器分类。订单号明确时，数据库在同一条联表查询中同时用 `order_no` 与认证客户的 `customer_no` 过滤；订单号未提供时，`order_agent` 先查询该客户的订单数量：零笔时说明无订单，恰好一笔时自动定位该订单，两笔及以上才要求用户补充订单号。只有命中的已授权订单才会提供给 Agent。随后 Agent 将用户意图、原始问题和已授权订单的业务字段交给 LLM，要求返回 `answer` 与 `used_fields` 的严格 JSON；输出无法通过结构校验时回退到确定性答复。LLM 不能执行数据库查询、决定授权范围或收到客户标识字段。完整原始记录不会进入 Supervisor 摘要或公开工具轨迹。`quantity` 为订单必填正整数，历史订单迁移时默认补为 `1`。
 
 每个 Worker 和 Supervisor 均有独立系统提示词；`ToolScope` 在运行时拒绝未授权工具调用，而不是仅依赖提示词约定。Supervisor 接收的是结构化摘要（已验证 facts、证据、Worker 摘要和待确认状态），不接收完整对话广播。
 
