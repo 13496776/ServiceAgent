@@ -1,0 +1,142 @@
+# FastAPI + DeepSeek V4 Flash Supervisor 多 Agent 客服 Demo
+
+## 编排与安全边界（v0.2）
+
+系统使用有界的 **Supervisor → Worker → Validator DAG**，不是自由群聊：每轮 Supervisor LLM 仅能从允许的 Worker 中选择一个；Worker 仅能看到本职所需输入，并返回 `WorkerReport` 固定 schema；Validator 在每条边上执行 schema、证据、权限和写操作规则。单个用户请求最多运行 **3 轮**，全流程 `max_tokens` 上限为 **128000**；重复 Worker 产出相同事实会以 `no_new_information` 硬停止，输入 `exit` 会显式终止并取消待确认操作。
+
+| Worker | 专属工具 | 职责 |
+|---|---|---|
+| `knowledge_agent` | `search_knowledge` | 只基于 RAG 证据回答，并引用文档编号 |
+| `order_agent` | `get_owned_order` | 仅查询已认证客户自己的订单 |
+| `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格、签发确认令牌、幂等提交退款 |
+| `handoff_agent` | `open_handoff_ticket` | 幂等创建人工工单 |
+
+认证客户查询到自己名下订单后，`order_agent` 可在其受限执行上下文中读取完整订单、产品和物流记录，并回答商品名称、购买数量或完整订单详情；完整原始记录不会进入 Supervisor 摘要或公开工具轨迹。`quantity` 为订单必填正整数，历史订单迁移时默认补为 `1`。
+
+每个 Worker 和 Supervisor 均有独立系统提示词；`ToolScope` 在运行时拒绝未授权工具调用，而不是仅依赖提示词约定。Supervisor 接收的是结构化摘要（已验证 facts、证据、Worker 摘要和待确认状态），不接收完整对话广播。
+
+退款闭环为：`订单归属查询 → 退款资格校验 → 用户回复“确认” → 确认令牌 + 身份 + 幂等键校验 → 创建申请`。确认令牌与会话、用户、订单、金额绑定，默认 15 分钟有效。
+
+### API 认证与幂等
+
+`/chat`、会话和知识查询需要 `Authorization: Bearer <API_KEY>`。所有 `/db/*` 写接口要求管理员角色和 `Idempotency-Key`。客户写退款必须走聊天确认工作流；`/db/refunds` 是管理员修复接口。
+
+通过环境变量 `CUSTOMER_SERVICE_API_KEYS` 配置生产密钥，例如：
+
+```bash
+export CUSTOMER_SERVICE_API_KEYS='{
+  "customer-secret": {"user_id":"u-1","customer_no":"CUST-001","role":"customer"},
+  "admin-secret": {"user_id":"ops-1","role":"admin"}
+}'
+export CONFIRMATION_TOKEN_SECRET='replace-with-a-random-secret'
+```
+
+未配置时仅为本地演示提供 `demo-customer-token` 与 `demo-admin-token`，不得用于生产。前端通过 `VITE_CUSTOMER_SERVICE_API_KEY` 传入演示 Token；生产应由自己的身份提供方签发短期 Token，而不是把长期密钥打包到浏览器。
+
+## 快速启动
+
+```bash
+cd code/zzh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+export DEEPSEEK_API_KEY='你的 DeepSeek API Key'
+# 可选：显式启用已下载的 SentenceTransformers / CrossEncoder；默认使用确定性本地降级。
+export RAG_USE_LOCAL_MODELS=1
+uvicorn app.main:app --reload
+```
+
+### React 前端
+
+另开一个终端：
+
+```bash
+cd code/zzh/frontend
+npm install
+npm run dev
+```
+
+浏览器访问 `http://127.0.0.1:5173`。前端会将 `/api/*` 代理到 FastAPI 的 `http://127.0.0.1:8000`，展示聊天结果、Agent 工具调用轨迹、RAG 运行状态和检索评测指标。
+
+启动后访问 `http://127.0.0.1:8000/docs`，或调用：
+
+```bash
+curl -X POST http://127.0.0.1:8000/chat \
+  -H 'content-type: application/json' \
+  -H 'Authorization: Bearer demo-customer-token' \
+  -d '{"session_id":"demo-1","message":"帮我查订单1001的物流"}'
+```
+
+## 压力测试
+
+项目提供 Locust 脚本 [`loadtest/locustfile.py`](loadtest/locustfile.py)，以不同权重模拟知识问答、订单物流查询、退款资格核验/确认和人工转接。每次任务使用唯一 `session_id`，并将 HTTP 失败、空回复、路由错误、退款未进入确认态等记为失败样本。它既可测接口时延和吞吐，也能暴露 Agent 路由和闭环流程的回归。
+
+**必须在隔离环境运行。** 脚本默认 `LOADTEST_ENABLE_WRITES=0`：退款只执行“准备并等待确认”，人工转接不执行。只有测试数据库可随时销毁时，才能明确设为 `1`；退款确认和人工转接会创建真实的测试记录。不要对生产地址、生产 Token 或日常演示数据库执行写压测。
+
+安装压测依赖并在一个终端启动隔离实例：
+
+```bash
+cd code/zzh
+. .venv/bin/activate
+pip install -r requirements-loadtest.txt
+
+# 不设置 DEEPSEEK_API_KEY 时会测本地 fallback 链路；设置后会产生真实模型调用、成本和限流。
+export DATABASE_URL=data/loadtest.db
+export REDIS_URL=redis://127.0.0.1:6379/1  # 推荐；未配置时会使用单进程内存会话
+uvicorn app.main:app --host 127.0.0.1 --port 8001
+```
+
+`requirements-loadtest.txt` 只包含 Locust；运行被压服务的 Python 环境仍需先按“快速启动”安装 `requirements.txt`。这样压测客户端可以单独放在另一台机器或独立虚拟环境中。
+
+另一个终端执行只读/半闭环基线压测：
+
+```bash
+cd code/zzh
+. .venv/bin/activate
+mkdir -p loadtest/reports
+locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
+  --headless -u 20 -r 2 -t 5m --html loadtest/reports/baseline.html
+```
+
+如需验证完整退款提交和人工工单的写路径，只能针对上面的隔离数据库额外设置：
+
+```bash
+export LOADTEST_ENABLE_WRITES=1
+locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
+  --headless -u 10 -r 1 -t 2m --html loadtest/reports/write-flow.html
+```
+
+可通过 `LOADTEST_API_KEY`、`LOADTEST_USER_ID`、`LOADTEST_ORDER_NO` 和 `LOADTEST_REFUND_ORDER_NO` 覆盖演示身份与订单。运行时应观察 RPS、成功率、P50/P95/P99、错误类型、CPU/内存、SQLite 锁竞争或 Redis 延迟，以及 Agent 特有的平均轮次、fallback/Validator 拒绝率、退款确认前写入率（必须为零）和同一幂等键是否只生成一条退款。Locust 的 HTML 报告提供端到端 HTTP 指标；要分析 LLM、检索、SQL、Redis 分段耗时，生产环境还应补 OpenTelemetry/Prometheus 埋点。
+
+当前 SQLite 和内存会话仅适合单进程 Demo。多 worker/多实例压测时必须配置共享 Redis，且应迁移 PostgreSQL 并为同 session 更新增加锁或 revision/CAS，避免状态 last-write-wins。
+
+## 目前实现
+
+- FastAPI API：健康检查、Agent/工具目录、聊天、会话查询和清理；
+- 有界 Supervisor DAG：Supervisor 每轮选择一个 Worker，最多 3 轮，并经过结构化 Validator；
+- 角色能力隔离：知识、订单、退款、人工转接 Worker 有独立系统提示词和独立 ToolScope；
+- 本地工具调用：查询订单、检查退款资格；
+- 多轮记忆：按 `session_id` 保存用户和 Agent 消息；
+- 高风险动作保护：退款必须由已认证客户明确确认，并携带确认令牌和幂等键后才执行写操作；
+- DeepSeek LLM：固定调用 `deepseek-v4-flash`，通过 `DEEPSEEK_API_KEY` 注入密钥；没有密钥时使用确定性 Supervisor fallback；
+- 数据层：默认创建 `data/customer_service.db` SQLite 数据库，启动时自动建表并写入演示数据；
+- 业务表：客户、产品、订单、物流、退款申请、客服工单、知识文档；
+- 数据库 API：`/db/customers`、`/db/products`、`/db/orders`、`/db/refunds`、`/db/tickets`、`/db/knowledge`；
+- RAG：`/db/knowledge/search?q=...` 检索知识文档，Knowledge Agent 将检索结果作为上下文交给 DeepSeek；
+- 混合检索：关键词与向量召回并行执行，通过 RRF 融合、去重与重排输出最终文档；Chroma、SentenceTransformers、CrossEncoder 和 Redis 均有本地降级路径；
+- 检索评测：`GET /eval/retrieval` 输出 Recall@K、MRR、nDCG@K 和逐条用例结果；
+- 测试覆盖：启动健康检查、Agent 路由、工具调用、退款确认、人工转接、记忆和会话清理。
+
+当前内存存储、示例订单和本地 fallback 仅用于 Demo；生产环境应替换为 Redis/PostgreSQL、真实业务 API、MCP Server、认证/权限和审计存储。模型固定为 `deepseek-v4-flash`，不要把 API Key 写进代码或提交到 Git。
+
+### 数据库与 RAG
+
+当前使用标准库 `sqlite3`，不要求现在就部署外部数据库。数据库路径由 `DATABASE_URL` 控制，默认是 `data/customer_service.db`。数据库访问集中在 `app/database.py`，业务输入/输出模型集中在 `app/db_models.py`，后续迁移 PostgreSQL 时可以替换 Database 实现而不改变 Agent 工具和 API Schema。
+
+结构化业务查询和 RAG 查询是两条不同链路：订单、客户、物流、退款、工单使用 SQL；产品规则、售后政策和技术支持文档使用 `knowledge_documents` 表检索。当前 RAG 是可运行的关键词检索基线，生产环境可以在不改接口的情况下替换为向量检索和重排序。
+
+### 混合 RAG、Redis 与评测
+
+`app/rag.py` 实现完整的检索编排：查询改写生成多个查询变体，SQLite 关键词召回和 Chroma 向量召回并行执行，基于 RRF 融合并按文档编号去重，最后使用 CrossEncoder 重排。配置并安装 `sentence-transformers` 后会使用 `BAAI/bge-small-zh-v1.5` 做 Embedding、`BAAI/bge-reranker-base` 做重排；模型未下载时使用确定性本地向量和词法重排，让开发与测试不依赖模型下载。
+
+设置 `REDIS_URL` 且 Redis 可连接时，会话消息自动写入 Redis 并设置 TTL；Redis 不可用时回退到内存存储。检索专项测评数据在 `app/eval_data/retrieval_cases.json`，可通过 `/eval/retrieval?k=5` 查看 Recall@K、MRR 和 nDCG@K。
