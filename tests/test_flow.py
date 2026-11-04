@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.main import app
-from app.agents import MultiAgentOrchestrator, OrderAgent, WorkflowState
+from app.agents import MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
 from app.database import Database
 from app.intent import FusionIntentRecognizer
 from app.tools import CustomerServiceTools
@@ -172,6 +172,40 @@ def test_submit_refund_uses_the_prepared_values_without_a_second_order_lookup(tm
     ).data
 
     assert result["submitted"] is True
+
+
+def test_refund_agent_uses_a_structured_llm_confirmation_before_submitting(tmp_path) -> None:
+    class ConfirmationLLM:
+        available = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+            self.calls.append((system_prompt, message))
+            return '{"action":"confirm","reply":"可以，提交退款。"}'
+
+    database = Database(str(tmp_path / "refund-agent.db"))
+    order = database.get_order_for_customer("1002", "CUST-001")
+    assert order is not None
+    tools = CustomerServiceTools(database=database)
+    llm = ConfirmationLLM()
+    agent = RefundAgent(tools.scope("refund_agent", "prepare_refund", "submit_refund"), llm, tools)
+    state = WorkflowState(
+        session_id="refund-llm", user_id="demo-user", customer_no="CUST-001",
+        message="可以，帮我提交吧", intent="refund", intent_confidence=1.0,
+        facts={"order_no": "1002"},
+        pending_confirmation={
+            "db_order_id": order["id"], "customer_id": order["customer_id"], "amount": float(order["total_amount"]),
+            "idempotency_key": "refund-llm-1002", "reason": "用户通过客服会话申请退款",
+        },
+    )
+
+    report = agent.run(state)
+
+    assert report.status == "finish"
+    assert report.tool_calls[0]["name"] == "submit_refund"
+    assert json.loads(llm.calls[0][1])["user_message"] == "可以，帮我提交吧"
 
 
 def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_output(tmp_path) -> None:

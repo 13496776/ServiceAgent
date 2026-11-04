@@ -42,6 +42,15 @@ class OrderAnswerPayload(BaseModel):
     used_fields: list[str] = Field(default_factory=list, max_length=20)
 
 
+class RefundConfirmationPayload(BaseModel):
+    """The constrained LLM decision for a previously prepared refund."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["confirm", "wait", "cancel"]
+    reply: str = Field(min_length=1, max_length=1000)
+
+
 class WorkflowState(BaseModel):
     session_id: str
     user_id: str
@@ -224,14 +233,63 @@ class RefundAgent(BaseWorker):
         "You are the refund worker. You may prepare a refund or submit an already prepared refund after explicit "
         "user confirmation. Never submit on an unconfirmed request."
     )
+    confirmation_prompt = (
+        "Decide whether the user is responding to a prepared refund. Return strict JSON only: "
+        '{"action":"confirm|wait|cancel","reply":"brief Chinese reply"}. '
+        "Use confirm only for an unambiguous instruction to submit this prepared refund. "
+        "Questions, hesitation, conditions, or unrelated requests must be wait. A clear refusal is cancel."
+    )
 
     @staticmethod
-    def _confirmed(message: str) -> bool:
-        return message.strip().lower() in {"确认", "确认提交", "同意", "yes", "confirm", "确认退款"}
+    def _fallback_confirmation_action(message: str) -> Literal["confirm", "wait", "cancel"]:
+        normalized = message.strip().lower()
+        if normalized in {"确认", "确认提交", "同意", "yes", "confirm", "确认退款"}:
+            return "confirm"
+        if any(phrase in normalized for phrase in ("取消", "不退", "不要退款", "算了")):
+            return "cancel"
+        return "wait"
+
+    def _confirmation_decision(self, state: WorkflowState, pending: dict[str, Any]) -> RefundConfirmationPayload:
+        if not self.llm.available:
+            action = self._fallback_confirmation_action(state.message)
+            replies = {
+                "confirm": "已确认提交退款申请。",
+                "wait": "退款申请仍待确认。请明确回复是否提交，或回复“exit”终止。",
+                "cancel": "已取消本次退款申请。",
+            }
+            return RefundConfirmationPayload(action=action, reply=replies[action])
+        request = json.dumps(
+            {
+                "user_message": state.message,
+                "prepared_refund": {"order_no": state.facts.get("order_no"), "amount": pending["amount"]},
+            },
+            ensure_ascii=False,
+        )
+        raw = self.llm.answer(self.confirmation_prompt, request, [], max_tokens=300)
+        if raw:
+            try:
+                return RefundConfirmationPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
+            except (AttributeError, ValidationError):
+                pass
+        return self._confirmation_decision_without_llm(state)
+
+    def _confirmation_decision_without_llm(self, state: WorkflowState) -> RefundConfirmationPayload:
+        action = self._fallback_confirmation_action(state.message)
+        replies = {
+            "confirm": "已确认提交退款申请。",
+            "wait": "退款申请仍待确认。请明确回复是否提交，或回复“exit”终止。",
+            "cancel": "已取消本次退款申请。",
+        }
+        return RefundConfirmationPayload(action=action, reply=replies[action])
 
     def run(self, state: WorkflowState) -> WorkerReport:
         pending = state.pending_confirmation
-        if pending and self._confirmed(state.message):
+        if pending:
+            decision = self._confirmation_decision(state, pending)
+            if decision.action == "cancel":
+                return WorkerReport(worker=self.name, status="finish", summary="用户取消了待确认退款。", answer=decision.reply)
+            if decision.action != "confirm":
+                return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款仍待 LLM 确认用户意图。", answer=decision.reply, pending_confirmation=pending)
             result = self.tools.call(
                 "submit_refund",
                 db_order_id=pending["db_order_id"],
@@ -247,8 +305,6 @@ class RefundAgent(BaseWorker):
             if not result.data.get("submitted"):
                 return WorkerReport(worker=self.name, status="failed", summary="退款提交被业务规则拒绝。", answer=f"未提交退款：{result.data['reason']}。", tool_calls=[record])
             return WorkerReport(worker=self.name, status="finish", summary="退款已通过用户确认和幂等键提交。", answer=f"退款申请已提交，申请单号为 {result.data['request_no']}，状态为 {result.data['status']}。", facts={"refund_request_no": result.data["request_no"], "refund_status": result.data["status"], "amount": result.data["amount"]}, tool_calls=[record])
-        if pending:
-            return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款已准备，等待用户明确确认。", answer="退款申请仍待确认。回复“确认”即可提交，或回复“exit”终止本次会话。", pending_confirmation=pending)
         if "db_order_id" not in state.private_facts:
             return WorkerReport(worker=self.name, status="continue", summary="退款需要先取得已验证订单事实。", answer="请先提供订单号，以便核验退款资格。")
         db_order_id = int(state.private_facts["db_order_id"])
@@ -339,7 +395,7 @@ class MultiAgentOrchestrator:
 
     @staticmethod
     def _is_confirmation(message: str) -> bool:
-        return RefundAgent._confirmed(message)
+        return RefundAgent._fallback_confirmation_action(message) == "confirm"
 
     def _allowed_workers(self, state: WorkflowState) -> list[str]:
         if state.pending_confirmation:
