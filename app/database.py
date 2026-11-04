@@ -98,6 +98,7 @@ class Database:
         with self.connection() as conn:
             conn.executescript(SCHEMA)
             self._migrate_orders_quantity(conn)
+            self._migrate_memory_summaries(conn)
             self._seed(conn)
 
     @staticmethod
@@ -106,6 +107,20 @@ class Database:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
         if "quantity" not in columns:
             conn.execute("ALTER TABLE orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0)")
+
+    @staticmethod
+    def _migrate_memory_summaries(conn: sqlite3.Connection) -> None:
+        """Keep one durable, append-only summary per session.
+
+        Earlier versions inserted a row for every summary attempt while reads
+        used only the newest row. Keep that effective value, remove superseded
+        rows, then enforce the one-row-per-session invariant.
+        """
+        conn.execute(
+            "DELETE FROM memory_summaries "
+            "WHERE id NOT IN (SELECT MAX(id) FROM memory_summaries GROUP BY session_id)"
+        )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_summaries_session ON memory_summaries(session_id)")
 
     def _seed(self, conn: sqlite3.Connection) -> None:
         now = utc_now()
@@ -207,14 +222,29 @@ class Database:
         with self.connection() as conn:
             conn.execute("INSERT INTO user_profiles(user_id,preferences,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET preferences=excluded.preferences,updated_at=excluded.updated_at", (user_id, __import__("json").dumps(preferences, ensure_ascii=False), utc_now()))
 
-    def save_summary(self, session_id: str, summary: str) -> None:
+    def append_summary(self, session_id: str, summary: str) -> None:
+        """Append one summarized batch to the session's single durable summary."""
         with self.connection() as conn:
-            conn.execute("INSERT INTO memory_summaries(session_id,summary,created_at) VALUES(?,?,?)", (session_id, summary, utc_now()))
+            conn.execute(
+                "INSERT INTO memory_summaries(session_id,summary,created_at) VALUES(?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET "
+                "summary=memory_summaries.summary || char(10) || char(10) || excluded.summary, "
+                "created_at=excluded.created_at",
+                (session_id, summary, utc_now()),
+            )
+
+    def save_summary(self, session_id: str, summary: str) -> None:
+        """Backward-compatible alias for callers that add a summary batch."""
+        self.append_summary(session_id, summary)
 
     def latest_summary(self, session_id: str) -> str | None:
         with self.connection() as conn:
             row = conn.execute("SELECT summary FROM memory_summaries WHERE session_id=? ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
         return row["summary"] if row else None
+
+    def clear_summary(self, session_id: str) -> None:
+        with self.connection() as conn:
+            conn.execute("DELETE FROM memory_summaries WHERE session_id=?", (session_id,))
 
     def list_rows(self, table: str) -> list[dict[str, Any]]:
         allowed = {"customers", "products", "orders", "shipments", "refund_requests", "support_tickets", "knowledge_documents"}

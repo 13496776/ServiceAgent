@@ -8,6 +8,7 @@ from app.main import app
 from app.agents import HandoffAgent, MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
 from app.database import Database
 from app.intent import FusionIntentRecognizer
+from app.memory import ConversationMemory, LayeredMemory
 from app.tools import CustomerServiceTools
 
 
@@ -329,6 +330,49 @@ def test_intent_recognizer_uses_rules_when_llm_is_unavailable() -> None:
     assert decision.intent == "order_tracking"
     assert decision.entities["order_no"] == "1001"
     assert "llm" not in decision.signals
+
+
+def test_layered_memory_slides_the_short_window_and_appends_summary_batches(tmp_path) -> None:
+    class SummaryLLM:
+        available = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+            self.calls.append(message)
+            return f"摘要-{len(self.calls)}"
+
+    database = Database(str(tmp_path / "memory.db"))
+    short_term = ConversationMemory()
+    llm = SummaryLLM()
+    memory = LayeredMemory(short_term, database, max_recent_messages=2, llm=llm)
+
+    memory.add("memory-session", "user", "第一条：我要查询订单1001的物流")
+    memory.add("memory-session", "assistant", "第二条：正在查询")
+    memory.add("memory-session", "user", "第三条：请告诉我最新位置")
+    memory.add("memory-session", "assistant", "第四条：物流在上海转运中心")
+
+    assert [item["content"] for item in memory.get("memory-session")] == ["第三条：请告诉我最新位置", "第四条：物流在上海转运中心"]
+    assert [item["content"] for item in short_term.get("memory-session")] == ["第三条：请告诉我最新位置", "第四条：物流在上海转运中心"]
+    assert llm.calls == ["user: 第一条：我要查询订单1001的物流", "assistant: 第二条：正在查询"]
+    assert database.latest_summary("memory-session") == "摘要-1\n\n摘要-2"
+    with database.connection() as conn:
+        assert conn.execute("SELECT COUNT(*) AS count FROM memory_summaries WHERE session_id=?", ("memory-session",)).fetchone()["count"] == 1
+
+
+def test_layered_memory_keeps_complete_expired_message_when_llm_is_unavailable(tmp_path) -> None:
+    message = "订单1001物流长时间没有更新，需要人工协助处理。" + "补充信息。" * 30
+    database = Database(str(tmp_path / "memory-fallback.db"))
+    memory = LayeredMemory(ConversationMemory(), database, max_recent_messages=1)
+
+    memory.add("memory-fallback", "user", message)
+    memory.add("memory-fallback", "assistant", "已收到")
+
+    assert database.latest_summary("memory-fallback") == f"user: {message}"
+
+    memory.clear("memory-fallback")
+    assert database.latest_summary("memory-fallback") is None
 
 
 def test_durable_conversation_summary_is_available_to_supervisor() -> None:

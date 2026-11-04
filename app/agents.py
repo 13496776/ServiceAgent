@@ -454,8 +454,8 @@ class MultiAgentOrchestrator:
 
     def __init__(self, memory: MemoryStore | None = None, tools: CustomerServiceTools | None = None, llm: LLMRuntime | None = None) -> None:
         self.tools = tools or CustomerServiceTools()
-        self.memory = memory or build_memory(self.tools.database)
         self.llm = llm or build_llm_runtime()
+        self.memory = memory or build_memory(self.tools.database, self.llm)
         self.intent_recognizer = FusionIntentRecognizer()
         self.agents: dict[str, BaseWorker] = {
             "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "search_knowledge"), self.llm, self.tools),
@@ -533,7 +533,9 @@ class MultiAgentOrchestrator:
             return ""
         # Durable summaries originate in free-form dialogue.  Do not forward
         # obvious contact identifiers to the supervisor LLM.
-        return WorkflowValidator._PII.sub("[REDACTED]", value)[:2000]
+        # Summary batches are appended chronologically; when the supervisor's
+        # bounded view is full, keep the most recent pre-window context.
+        return WorkflowValidator._PII.sub("[REDACTED]", value)[-2000:]
 
     def _save(self, state: WorkflowState, last_agent: str) -> None:
         self.memory.set_task_state(state.session_id, {
