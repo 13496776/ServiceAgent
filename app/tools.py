@@ -55,6 +55,10 @@ class CustomerServiceTools:
             "prepare_refund": self.prepare_refund,
             "submit_refund": self.submit_refund,
             "open_handoff_ticket": self.open_handoff_ticket,
+            "register_account_identity": self.register_account_identity,
+            "verify_account_identity": self.verify_account_identity,
+            "change_account_password": self.change_account_password,
+            "get_account_info": self.get_account_info,
         }
 
     def names(self) -> list[str]:
@@ -134,6 +138,18 @@ class CustomerServiceTools:
         }
         created, replayed = self.database.insert_idempotent("support_tickets", values, "handoff", idempotency_key)
         return ToolResult("open_handoff_ticket", {"created": True, "replayed": replayed, "ticket_no": created["ticket_no"], "status": created["status"]})
+
+    def register_account_identity(self, *, user_id: str, customer_no: str, password: str) -> ToolResult:
+        return ToolResult("register_account_identity", self.database.register_account(user_id, customer_no, password))
+
+    def verify_account_identity(self, *, user_id: str, customer_no: str, password: str) -> ToolResult:
+        return ToolResult("verify_account_identity", self.database.verify_account_identity(user_id, customer_no, password))
+
+    def change_account_password(self, *, user_id: str, customer_no: str, current_password: str, new_password: str) -> ToolResult:
+        return ToolResult("change_account_password", self.database.change_account_password(user_id, customer_no, current_password, new_password))
+
+    def get_account_info(self, *, user_id: str, customer_no: str) -> ToolResult:
+        return ToolResult("get_account_info", self.database.get_account_info(user_id, customer_no))
 
     @staticmethod
     def redact_pii(message: str) -> str:

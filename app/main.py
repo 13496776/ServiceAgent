@@ -6,11 +6,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from .agents import MultiAgentOrchestrator
-from .auth import Principal, current_principal, require_admin
+from .auth import Principal, current_principal, issue_access_token, require_admin
 from .db_models import Customer, CustomerCreate, KnowledgeDocument, KnowledgeDocumentCreate, KnowledgeSearchResult, Order, OrderCreate, Product, ProductCreate, RefundCreate, RefundRequest, SupportTicket, TicketCreate
 from .database import Database
 from .evaluation import RetrievalEvaluator
-from .models import ChatRequest, ChatResponse, HealthResponse, SessionResponse
+from .models import ChatRequest, ChatResponse, HealthResponse, LoginRequest, LoginResponse, SessionResponse
 
 app = FastAPI(title="Bounded Supervisor Multi-Agent Customer Service", version="0.2.0")
 app.add_middleware(
@@ -42,6 +42,25 @@ async def favicon() -> Response:
 
 async def _idempotency_key(value: str = Header(..., alias="Idempotency-Key", min_length=8, max_length=200)) -> str:
     return value
+
+
+@app.post("/auth/login", response_model=LoginResponse)
+async def login(request: LoginRequest) -> LoginResponse:
+    authenticated = database.authenticate_account(request.user_id, request.password)
+    if not authenticated:
+        raise HTTPException(status_code=401, detail="Invalid user ID or password")
+    principal = Principal(
+        user_id=authenticated["user_id"],
+        customer_no=authenticated["customer_no"],
+        role=authenticated["role"],
+    )
+    token, expires_at = issue_access_token(principal, int(authenticated["session_version"]))
+    return LoginResponse(
+        access_token=token,
+        expires_at=expires_at,
+        user_id=principal.user_id,
+        customer_no=principal.customer_no or "",
+    )
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -77,7 +96,8 @@ async def chat(request: ChatRequest, principal: Principal = Depends(current_prin
         raise HTTPException(status_code=403, detail="request user_id does not match authenticated principal")
     if not principal.customer_no:
         raise HTTPException(status_code=403, detail="a customer identity is required for chat")
-    result = orchestrator.chat(request.session_id, request.message, principal.user_id, principal.customer_no)
+    account_operation = request.account_operation.model_dump(exclude_none=True) if request.account_operation else None
+    result = orchestrator.chat(request.session_id, request.message, principal.user_id, principal.customer_no, account_operation)
     return ChatResponse(session_id=request.session_id, reply=result.reply, intent=result.intent, agent=result.agent, requires_confirmation=result.requires_confirmation, trace=result.trace, tool_calls=result.tool_calls, intent_confidence=result.intent_confidence, intent_candidates=result.intent_candidates, status=result.status, termination_reason=result.termination_reason, rounds=result.rounds, summary=result.summary)
 
 

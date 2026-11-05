@@ -9,6 +9,7 @@
 | `knowledge_agent` | `search_knowledge` | 只基于 RAG 证据回答，并引用文档编号 |
 | `order_agent` | `list_owned_orders`, `get_owned_order` | 在认证客户的订单集中定位并查询订单 |
 | `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格，由 LLM 理解确认意图后幂等提交退款 |
+| `account_agent` | `register_account_identity`, `verify_account_identity`, `change_account_password`, `get_account_info` | 为当前认证用户注册账户身份、验证身份、修改密码和查看脱敏账户信息 |
 | `handoff_agent` | `open_handoff_ticket` | LLM 提取规范字段并进行语义去重后创建人工工单 |
 
 请求先经过 API 认证取得客户身份和 `customer_no`，再由 LLM 优先、规则降级的意图识别器分类。订单号明确时，数据库在同一条联表查询中同时用 `order_no` 与认证客户的 `customer_no` 过滤；订单号未提供时，`order_agent` 先查询该客户的订单数量：零笔时说明无订单，恰好一笔时自动定位该订单，两笔及以上才要求用户补充订单号。命中的订单行会在工具层立刻标准化并拆分为三种边界：公开摘要供 Supervisor 和 API 轨迹使用、仅含数据库订单 ID 的私有工作流数据供退款流程使用、以及仅含允许业务字段的 LLM 上下文。`order_agent` 不接收原始数据库行。LLM 根据用户意图、原始问题和 LLM 上下文返回 `answer` 与 `used_fields` 的严格 JSON；输出无法通过结构校验时回退到确定性答复。LLM 不能执行数据库查询、决定授权范围或收到客户标识字段。`quantity` 为订单必填正整数，历史订单迁移时默认补为 `1`。
@@ -21,7 +22,7 @@
 
 ### API 认证与幂等
 
-`/chat`、会话和知识查询需要 `Authorization: Bearer <API_KEY>`。所有 `/db/*` 写接口要求管理员角色和 `Idempotency-Key`。客户写退款必须走聊天确认工作流；`/db/refunds` 是管理员修复接口。
+`/chat`、会话和知识查询需要 `Authorization: Bearer <TOKEN>`。客户可在完成账户身份注册后调用 `POST /auth/login` 以 `user_id` 和密码换取一小时有效的签名 Bearer Token；该 Token 在每次请求时都会确认账户仍有效。修改密码会使此前签发的全部密码登录 Token 立即失效。所有 `/db/*` 写接口要求管理员角色和 `Idempotency-Key`。客户写退款必须走聊天确认工作流；`/db/refunds` 是管理员修复接口。
 
 通过环境变量 `CUSTOMER_SERVICE_API_KEYS` 配置生产密钥，例如：
 
@@ -33,6 +34,34 @@ export CUSTOMER_SERVICE_API_KEYS='{
 ```
 
 未配置时仅为本地演示提供 `demo-customer-token` 与 `demo-admin-token`，不得用于生产。前端通过 `VITE_CUSTOMER_SERVICE_API_KEY` 传入演示 Token；生产应由自己的身份提供方签发短期 Token，而不是把长期密钥打包到浏览器。
+
+密码登录 Token 使用 `AUTH_TOKEN_SECRET` 进行 HMAC-SHA256 签名。生产环境必须设置足够长的随机值，并让所有应用实例共享该值；未设置时仅使用开发环境默认值。演示 API Key 只用于客户开户前的受控引导和管理员操作，生产环境应替换为邀请、短信验证码、企业单点登录或其他独立的开户证明流程。
+
+### 账户操作
+
+`account` 意图会固定路由到 `account_agent`。`account_agent` 先根据用户的自然语言选择一个受限账户工具；密码不应放在 `message` 中，而应放在 `/chat` 请求的 `account_operation` 结构化字段。该字段只在当前请求内提供给账户工具，不发送给 LLM，也不写入对话消息、工具调用轨迹或会话状态。账户身份只能绑定到当前 Bearer Token 已认证的 `user_id` 和 `customer_no`，不能通过聊天操作其他用户。
+
+```json
+{
+  "session_id": "account-1",
+  "message": "请帮我注册账户身份",
+  "account_operation": {
+    "password": "ExamplePass123"
+  }
+}
+```
+
+`account_agent` 的 LLM 会在受限工具中选择 `register_account_identity`、`verify_account_identity`、`change_account_password`、`get_account_info` 或不调用工具。注册和身份验证使用 `password`；改密码使用 `current_password` 与 `new_password`；查看账户信息不需要 `account_operation`。密码要求 12 至 128 个字符，且至少包含一个字母和一个数字。服务只保存 PBKDF2-HMAC-SHA256 加盐哈希，不保存明文密码；返回的电话和邮箱会脱敏。
+
+注册完成后，可使用密码登录：
+
+```bash
+curl -X POST http://127.0.0.1:8000/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"user_id":"demo-user","password":"ExamplePass123"}'
+```
+
+响应中的 `access_token` 可作为 `Authorization: Bearer <access_token>` 用于后续聊天请求。改密码后，旧密码和用旧密码取得的登录 Token 都会失效。
 
 ## 快速启动
 
@@ -121,7 +150,7 @@ locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
 - 高风险动作保护：退款必须由已认证客户明确确认，并携带确认令牌和幂等键后才执行写操作；
 - DeepSeek LLM：固定调用 `deepseek-v4-flash`，通过 `DEEPSEEK_API_KEY` 注入密钥；没有密钥时使用确定性 Supervisor fallback；
 - 数据层：默认创建 `data/customer_service.db` SQLite 数据库，启动时自动建表并写入演示数据；
-- 业务表：客户、产品、订单、物流、退款申请、客服工单、知识文档；
+- 业务表：客户、账户凭据、产品、订单、物流、退款申请、客服工单、知识文档；
 - 数据库 API：`/db/customers`、`/db/products`、`/db/orders`、`/db/refunds`、`/db/tickets`、`/db/knowledge`；
 - RAG：`/db/knowledge/search?q=...` 检索知识文档，Knowledge Agent 将检索结果作为上下文交给 DeepSeek；
 - 混合检索：关键词与向量召回并行执行，通过 RRF 融合、去重与重排输出最终文档；Chroma、SentenceTransformers、CrossEncoder 和 Redis 均有本地降级路径；

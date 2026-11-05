@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import hashlib
+import hmac
 import json
+import secrets
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +55,18 @@ CREATE TABLE IF NOT EXISTS knowledge_documents (
 CREATE TABLE IF NOT EXISTS user_profiles (
   user_id TEXT PRIMARY KEY, preferences TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL UNIQUE,
+  customer_id INTEGER NOT NULL UNIQUE REFERENCES customers(id),
+  password_salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  password_iterations INTEGER NOT NULL,
+  session_version INTEGER NOT NULL DEFAULT 1,
+  identity_verified_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS memory_summaries (
   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, summary TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -98,6 +112,7 @@ class Database:
         with self.connection() as conn:
             conn.executescript(SCHEMA)
             self._migrate_orders_quantity(conn)
+            self._migrate_accounts(conn)
             self._migrate_memory_summaries(conn)
             self._seed(conn)
 
@@ -107,6 +122,13 @@ class Database:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
         if "quantity" not in columns:
             conn.execute("ALTER TABLE orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0)")
+
+    @staticmethod
+    def _migrate_accounts(conn: sqlite3.Connection) -> None:
+        """Add session invalidation state to databases created before password login."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "session_version" not in columns:
+            conn.execute("ALTER TABLE accounts ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
 
     @staticmethod
     def _migrate_memory_summaries(conn: sqlite3.Connection) -> None:
@@ -186,6 +208,162 @@ class Database:
     def get_customer_by_no(self, customer_no: str) -> dict[str, Any] | None:
         with self.connection() as conn:
             return self.row(conn.execute("SELECT * FROM customers WHERE customer_no=?", (customer_no,)).fetchone())
+
+    @staticmethod
+    def _password_error(password: str) -> str | None:
+        if not 12 <= len(password) <= 128:
+            return "密码长度必须为 12 到 128 个字符"
+        if not any(char.isalpha() for char in password) or not any(char.isdigit() for char in password):
+            return "密码必须同时包含字母和数字"
+        return None
+
+    @staticmethod
+    def _password_hash(password: str, salt: bytes, iterations: int = 600_000) -> str:
+        return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations).hex()
+
+    @staticmethod
+    def _mask_phone(phone: str | None) -> str | None:
+        return f"{phone[:3]}****{phone[-4:]}" if phone and len(phone) >= 7 else None
+
+    @staticmethod
+    def _mask_email(email: str | None) -> str | None:
+        if not email or "@" not in email:
+            return None
+        local, domain = email.split("@", 1)
+        return f"{local[:1]}***@{domain}"
+
+    @classmethod
+    def _account_public_view(cls, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "user_id": row["user_id"],
+            "customer_no": row["customer_no"],
+            "name": row["name"],
+            "status": row["status"],
+            "phone": cls._mask_phone(row["phone"]),
+            "email": cls._mask_email(row["email"]),
+            "identity_verified_at": row["identity_verified_at"],
+        }
+
+    def get_account_info(self, user_id: str, customer_no: str) -> dict[str, Any]:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT a.user_id, a.identity_verified_at, c.customer_no, c.name, c.status, c.phone, c.email "
+                "FROM accounts a JOIN customers c ON c.id=a.customer_id "
+                "WHERE a.user_id=? AND c.customer_no=?",
+                (user_id, customer_no),
+            ).fetchone()
+        return {"found": bool(row), "profile": self._account_public_view(row) if row else None}
+
+    def register_account(self, user_id: str, customer_no: str, password: str) -> dict[str, Any]:
+        error = self._password_error(password)
+        if error:
+            return {"registered": False, "reason": error}
+        salt = secrets.token_bytes(16)
+        iterations = 600_000
+        password_hash = self._password_hash(password, salt, iterations)
+        with self.connection() as conn:
+            customer = conn.execute("SELECT id FROM customers WHERE customer_no=?", (customer_no,)).fetchone()
+            if not customer:
+                return {"registered": False, "reason": "认证客户不存在"}
+            existing = conn.execute(
+                "SELECT 1 FROM accounts WHERE user_id=? OR customer_id=?", (user_id, customer["id"])
+            ).fetchone()
+            if existing:
+                return {"registered": False, "reason": "该用户身份已注册，请验证身份或修改密码"}
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO accounts(user_id,customer_id,password_salt,password_hash,password_iterations,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (user_id, customer["id"], salt.hex(), password_hash, iterations, now, now),
+            )
+        return {"registered": True, **self.get_account_info(user_id, customer_no)}
+
+    def verify_account_identity(self, user_id: str, customer_no: str, password: str) -> dict[str, Any]:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT a.password_salt,a.password_hash,a.password_iterations "
+                "FROM accounts a JOIN customers c ON c.id=a.customer_id "
+                "WHERE a.user_id=? AND c.customer_no=?",
+                (user_id, customer_no),
+            ).fetchone()
+            if not row:
+                return {"verified": False, "reason": "尚未注册账户身份"}
+            candidate = self._password_hash(password, bytes.fromhex(row["password_salt"]), int(row["password_iterations"]))
+            if not hmac.compare_digest(candidate, row["password_hash"]):
+                return {"verified": False, "reason": "身份验证未通过"}
+            verified_at = utc_now()
+            conn.execute(
+                "UPDATE accounts SET identity_verified_at=?,updated_at=? "
+                "WHERE user_id=?",
+                (verified_at, verified_at, user_id),
+            )
+        return {"verified": True, "profile": self.get_account_info(user_id, customer_no)["profile"]}
+
+    def authenticate_account(self, user_id: str, password: str) -> dict[str, Any] | None:
+        """Verify a password for login and return only the authenticated principal data."""
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT a.user_id,a.password_salt,a.password_hash,a.password_iterations,a.session_version, "
+                "c.customer_no,c.status "
+                "FROM accounts a JOIN customers c ON c.id=a.customer_id "
+                "WHERE a.user_id=?",
+                (user_id,),
+            ).fetchone()
+            if not row or row["status"] != "active":
+                return None
+            candidate = self._password_hash(password, bytes.fromhex(row["password_salt"]), int(row["password_iterations"]))
+            if not hmac.compare_digest(candidate, row["password_hash"]):
+                return None
+            verified_at = utc_now()
+            conn.execute(
+                "UPDATE accounts SET identity_verified_at=?,updated_at=? WHERE user_id=?",
+                (verified_at, verified_at, user_id),
+            )
+        return {
+            "user_id": row["user_id"],
+            "customer_no": row["customer_no"],
+            "role": "customer",
+            "session_version": int(row["session_version"]),
+        }
+
+    def session_principal(self, user_id: str, customer_no: str, session_version: int) -> dict[str, str] | None:
+        """Confirm that a signed session still belongs to an active, current account."""
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT a.user_id,c.customer_no,c.status FROM accounts a "
+                "JOIN customers c ON c.id=a.customer_id "
+                "WHERE a.user_id=? AND c.customer_no=? AND a.session_version=?",
+                (user_id, customer_no, session_version),
+            ).fetchone()
+        if not row or row["status"] != "active":
+            return None
+        return {"user_id": row["user_id"], "customer_no": row["customer_no"], "role": "customer"}
+
+    def change_account_password(self, user_id: str, customer_no: str, current_password: str, new_password: str) -> dict[str, Any]:
+        error = self._password_error(new_password)
+        if error:
+            return {"changed": False, "reason": error}
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT a.password_salt,a.password_hash,a.password_iterations "
+                "FROM accounts a JOIN customers c ON c.id=a.customer_id "
+                "WHERE a.user_id=? AND c.customer_no=?",
+                (user_id, customer_no),
+            ).fetchone()
+            if not row:
+                return {"changed": False, "reason": "尚未注册账户身份"}
+            current_hash = self._password_hash(current_password, bytes.fromhex(row["password_salt"]), int(row["password_iterations"]))
+            if not hmac.compare_digest(current_hash, row["password_hash"]):
+                return {"changed": False, "reason": "当前密码验证未通过"}
+            salt = secrets.token_bytes(16)
+            iterations = 600_000
+            updated_at = utc_now()
+            conn.execute(
+                "UPDATE accounts SET password_salt=?,password_hash=?,password_iterations=?,session_version=session_version+1,identity_verified_at=?,updated_at=? "
+                "WHERE user_id=?",
+                (salt.hex(), self._password_hash(new_password, salt, iterations), iterations, updated_at, updated_at, user_id),
+            )
+        return {"changed": True}
 
     def check_refund(self, order_no: str) -> dict[str, Any]:
         order = self.get_order(order_no)
