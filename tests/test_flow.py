@@ -390,7 +390,14 @@ def test_durable_conversation_summary_is_available_to_supervisor() -> None:
             self.task_state[session_id] = state
 
         def context(self, session_id: str, user_id: str) -> dict[str, object]:
-            return {"summary": "较早对话：用户咨询过退款流程，联系电话为13800000000。"}
+            return {
+                "summary": "较早对话：用户咨询过退款流程，联系电话为13800000000。",
+                "profile": {
+                    "preferred_language": "中文",
+                    "contact_phone": "13800000000",
+                    "notification_preferences": {"channel": "app"},
+                },
+            }
 
     class RecordingLLM:
         available = False
@@ -408,3 +415,7 @@ def test_durable_conversation_summary_is_available_to_supervisor() -> None:
 
     supervisor_view = json.loads(llm.calls[0][1])
     assert supervisor_view["conversation_summary"] == "较早对话：用户咨询过退款流程，联系电话为[REDACTED]。"
+    assert supervisor_view["user_profile"] == {
+        "preferred_language": "中文",
+        "notification_preferences": {"channel": "app"},
+    }
