@@ -51,6 +51,14 @@ class RefundConfirmationPayload(BaseModel):
     reply: str = Field(min_length=1, max_length=1000)
 
 
+class AccountToolSelectionPayload(BaseModel):
+    """The account worker's tool-selection result; it never contains secrets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: Literal["register_account_identity", "verify_account_identity", "change_account_password", "get_account_info", "none"]
+
+
 class HandoffTicketPayload(BaseModel):
     """Canonical ticket fields used to deduplicate equivalent handoff requests."""
 
@@ -69,6 +77,9 @@ class WorkflowState(BaseModel):
     intent: str
     intent_confidence: float
     entities: dict[str, str] = Field(default_factory=dict)
+    # Password-bearing account inputs are ephemeral: they are available only
+    # to AccountAgent during this request and are excluded from saved state.
+    account_operation: dict[str, str] | None = Field(default=None, exclude=True)
     # This is a bounded, durable summary of older turns.  It is context for
     # routing only, never a source of business facts or tool arguments.
     conversation_summary: str = Field(default="", max_length=2000)
@@ -334,6 +345,124 @@ class RefundAgent(BaseWorker):
         return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款资格已验证，等待用户明确确认。", answer=f"订单 {state.facts['order_no']} 符合退款条件，退款金额为 {prepared.data['amount']}。是否确认提交退款申请？", facts={"amount": prepared.data["amount"], "status": prepared.data["status"]}, pending_confirmation=pending, tool_calls=[record])
 
 
+class AccountAgent(BaseWorker):
+    """Performs account actions from a structured, non-persistent secret payload."""
+
+    name = "account_agent"
+    system_prompt = (
+        "You are the account worker. Account secrets are supplied only through a structured secure payload, "
+        "never through the LLM or the conversation transcript. Do not reveal passwords, password hashes, "
+        "or unmasked contact details."
+    )
+    tool_selection_prompt = (
+        "Choose exactly one allowed account tool for the user's message. Return strict JSON only: "
+        '{"tool":"register_account_identity|verify_account_identity|change_account_password|get_account_info|none"}. '
+        "register_account_identity creates an account identity; verify_account_identity proves identity or checks a password; "
+        "change_account_password changes or resets a password; get_account_info reads account details; none is for an unclear request."
+    )
+
+    @staticmethod
+    def _missing(tool: str, fields: tuple[str, ...]) -> WorkerReport:
+        labels = {"password": "密码", "current_password": "当前密码", "new_password": "新密码"}
+        needed = "、".join(labels[field] for field in fields)
+        return WorkerReport(
+            worker="account_agent",
+            status="finish",
+            summary=f"账户工具 {tool} 缺少安全字段。",
+            answer=f"此操作需要通过安全账户参数提供{needed}，请勿把密码写入聊天消息。",
+        )
+
+    def _fallback_tool(self, message: str) -> str:
+        normalized = message.lower()
+        if any(word in normalized for word in ("修改密码", "更改密码", "改密码", "重置密码")):
+            return "change_account_password"
+        if any(word in normalized for word in ("注册", "创建账户", "开户注册")):
+            return "register_account_identity"
+        if any(word in normalized for word in ("验证身份", "验证密码", "身份认证", "验证账号")) or ("验证" in normalized and "身份" in normalized):
+            return "verify_account_identity"
+        if any(word in normalized for word in ("账户信息", "账号信息", "我的账户", "个人信息")):
+            return "get_account_info"
+        return "none"
+
+    def _select_tool(self, state: WorkflowState) -> str:
+        """Use the LLM for intent-to-tool selection without exposing account secrets."""
+        if self.llm.available:
+            raw = self.llm.answer(self.tool_selection_prompt, json.dumps({"user_message": state.message}, ensure_ascii=False), [], max_tokens=200)
+            if raw:
+                try:
+                    tool = AccountToolSelectionPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip()).tool
+                    return tool if tool == "none" or tool in self.tools.names else "none"
+                except (AttributeError, ValidationError):
+                    pass
+        return self._fallback_tool(state.message)
+
+    def _record(self, result: Any, tool: str, state: WorkflowState) -> dict[str, Any]:
+        return self._call_record(
+            result.name,
+            {"authenticated_user": state.user_id, "authenticated_customer": True, "selected_tool": tool},
+            result.data,
+        )
+
+    def _register_account_identity(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
+        password = operation.get("password")
+        if not password:
+            return self._missing("register_account_identity", ("password",))
+        result = self.tools.call("register_account_identity", user_id=state.user_id, customer_no=state.customer_no, password=password)
+        answer = "账户身份已注册。" if result.data.get("registered") else f"账户身份未注册：{result.data['reason']}。"
+        return WorkerReport(worker=self.name, status="finish", summary="已执行账户身份注册。", answer=answer, facts={"account_registered": bool(result.data.get("registered"))}, tool_calls=[self._record(result, "register_account_identity", state)])
+
+    def _verify_account_identity(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
+        password = operation.get("password")
+        if not password:
+            return self._missing("verify_account_identity", ("password",))
+        result = self.tools.call("verify_account_identity", user_id=state.user_id, customer_no=state.customer_no, password=password)
+        answer = "身份验证通过。" if result.data.get("verified") else f"身份验证未通过：{result.data['reason']}。"
+        return WorkerReport(worker=self.name, status="finish", summary="已执行账户身份验证。", answer=answer, facts={"identity_verified": bool(result.data.get("verified"))}, tool_calls=[self._record(result, "verify_account_identity", state)])
+
+    def _change_account_password(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
+        current_password = operation.get("current_password")
+        new_password = operation.get("new_password")
+        if not current_password or not new_password:
+            return self._missing("change_account_password", ("current_password", "new_password"))
+        result = self.tools.call(
+            "change_account_password",
+            user_id=state.user_id,
+            customer_no=state.customer_no,
+            current_password=current_password,
+            new_password=new_password,
+        )
+        answer = "密码修改成功。" if result.data.get("changed") else f"密码未修改：{result.data['reason']}。"
+        return WorkerReport(worker=self.name, status="finish", summary="已执行密码修改。", answer=answer, facts={"password_changed": bool(result.data.get("changed"))}, tool_calls=[self._record(result, "change_account_password", state)])
+
+    def _get_account_info(self, state: WorkflowState, _: dict[str, str]) -> WorkerReport:
+        result = self.tools.call("get_account_info", user_id=state.user_id, customer_no=state.customer_no)
+        if not result.data.get("found"):
+            answer = "当前认证身份尚未注册账户。"
+        else:
+            profile = result.data["profile"]
+            answer = f"账户已注册，当前账户状态为 {profile['status']}。"
+        return WorkerReport(worker=self.name, status="finish", summary="已读取当前认证账户信息。", answer=answer, facts={"account_found": bool(result.data.get("found"))}, tool_calls=[self._record(result, "get_account_info", state)])
+
+    def run(self, state: WorkflowState) -> WorkerReport:
+        operation = state.account_operation or {}
+        tool = self._select_tool(state)
+        handlers = {
+            "register_account_identity": self._register_account_identity,
+            "verify_account_identity": self._verify_account_identity,
+            "change_account_password": self._change_account_password,
+            "get_account_info": self._get_account_info,
+        }
+        if tool in handlers:
+            return handlers[tool](state, operation)
+
+        return WorkerReport(
+            worker=self.name,
+            status="finish",
+            summary="账户操作意图不明确。",
+            answer="我可以协助注册账户身份、验证身份、修改密码或查看账户信息。请说明你希望办理的操作。",
+        )
+
+
 class HandoffAgent(BaseWorker):
     name = "handoff_agent"
     system_prompt = "You are the handoff worker. Extract canonical ticket fields, then create one idempotent human-support ticket for an authenticated customer."
@@ -442,6 +571,12 @@ class WorkflowValidator:
                     errors.append("refund write lacks authentication, confirmation, or idempotency")
             if call["name"] == "open_handoff_ticket" and not call["arguments"].get("idempotency_key"):
                 errors.append("handoff write lacks idempotency")
+            if call["name"] in {"register_account_identity", "verify_account_identity", "change_account_password", "get_account_info"}:
+                args = call["arguments"]
+                if not args.get("authenticated_user") or not args.get("authenticated_customer"):
+                    errors.append("account action lacks authenticated identity")
+                if any(key in args for key in ("password", "current_password", "new_password")):
+                    errors.append("account secret leaked into tool trace")
         return errors
 
 
@@ -471,6 +606,7 @@ class MultiAgentOrchestrator:
             "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "search_knowledge"), self.llm, self.tools),
             "order_agent": OrderAgent(self.tools.scope("order_agent", "list_owned_orders", "get_owned_order"), self.llm, self.tools),
             "refund_agent": RefundAgent(self.tools.scope("refund_agent", "prepare_refund", "submit_refund"), self.llm, self.tools),
+            "account_agent": AccountAgent(self.tools.scope("account_agent", "register_account_identity", "verify_account_identity", "change_account_password", "get_account_info"), self.llm, self.tools),
             "handoff_agent": HandoffAgent(self.tools.scope("handoff_agent", "open_handoff_ticket"), self.llm, self.tools),
         }
 
@@ -491,6 +627,8 @@ class MultiAgentOrchestrator:
             return ["refund_agent"] if "db_order_id" in state.private_facts else ["order_agent"]
         if state.intent == "order_tracking":
             return ["order_agent"]
+        if state.intent == "account":
+            return ["account_agent"]
         return ["knowledge_agent", "handoff_agent"]
 
     def _fallback_decision(self, state: WorkflowState, allowed: list[str]) -> str:
@@ -587,16 +725,21 @@ class MultiAgentOrchestrator:
             "intent": state.intent,
             "agent": last_agent,
             "user_id": state.user_id,
-            "workflow_state": state.model_dump_json(),
+            "workflow_state": state.model_dump_json(exclude={"account_operation"}),
         })
 
     def session_owner(self, session_id: str) -> str | None:
         return self.memory.get_task_state(session_id).get("user_id")
 
-    def chat(self, session_id: str, message: str, user_id: str, customer_no: str) -> AgentResult:
+    def chat(self, session_id: str, message: str, user_id: str, customer_no: str, account_operation: dict[str, str] | None = None) -> AgentResult:
         prior = self._load_previous(session_id)
         prior_intent = str(prior.pop("intent", ""))
         decision: IntentDecision = self.intent_recognizer.recognize(message, {"intent": prior_intent}, self.llm)
+        # A structured account operation is an authenticated command, so it
+        # takes precedence over free-form intent classification. A pending
+        # refund remains owned by its confirmation workflow.
+        if account_operation and not prior.get("pending_confirmation"):
+            decision = IntentDecision("account", 1.0, [{"intent": "account", "score": 1.0}], {}, {"account_operation": 1.0})
         # A pending confirmation owns the next turn, even when the short confirmation text has no intent keywords.
         if prior.get("pending_confirmation") and self._is_confirmation(message):
             decision = IntentDecision("refund", 1.0, [{"intent": "refund", "score": 1.0}], {}, {"refund": 1.0})
@@ -610,6 +753,7 @@ class MultiAgentOrchestrator:
             intent=decision.intent,
             intent_confidence=decision.confidence,
             entities=decision.entities,
+            account_operation=account_operation,
             conversation_summary=self._conversation_summary(memory_context),
             user_profile=self._user_profile(memory_context),
             **prior,

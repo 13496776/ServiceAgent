@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.main import app
-from app.agents import HandoffAgent, MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
+from app.agents import AccountAgent, HandoffAgent, MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
 from app.database import Database
 from app.intent import FusionIntentRecognizer
 from app.memory import ConversationMemory, LayeredMemory
@@ -39,6 +39,7 @@ async def test_supervisor_catalog_and_role_capabilities(client) -> None:
     assert agents["knowledge_agent"]["tools"] == ["search_knowledge"]
     assert agents["order_agent"]["tools"] == ["get_owned_order", "list_owned_orders"]
     assert agents["refund_agent"]["tools"] == ["prepare_refund", "submit_refund"]
+    assert agents["account_agent"]["tools"] == ["change_account_password", "get_account_info", "register_account_identity", "verify_account_identity"]
     assert all(agent["system_prompt"] for agent in agents.values())
 
 
@@ -113,6 +114,45 @@ async def test_write_api_needs_auth_and_idempotency(client) -> None:
     assert first.status_code == 201
     assert second.status_code == 201
     assert first.json()["id"] == second.json()["id"]
+
+
+@pytest.mark.anyio
+async def test_password_login_closes_the_account_lifecycle_and_password_change_revokes_old_tokens(client) -> None:
+    registered = await client.post(
+        "/chat",
+        headers=CUSTOMER_HEADERS,
+        json={
+            "session_id": "password-enrollment",
+            "message": "请帮我注册账户身份",
+            "account_operation": {"password": "AccountPass123"},
+        },
+    )
+    assert registered.status_code == 200
+    assert registered.json()["agent"] == "account_agent"
+
+    login = await client.post("/auth/login", json={"user_id": "demo-user", "password": "AccountPass123"})
+    assert login.status_code == 200
+    first_token = login.json()["access_token"]
+    session_headers = {"Authorization": f"Bearer {first_token}"}
+    assert (await client.post("/chat", headers=session_headers, json={"session_id": "password-session", "message": "查看我的账户信息"})).status_code == 200
+
+    changed = await client.post(
+        "/chat",
+        headers=session_headers,
+        json={
+            "session_id": "password-change",
+            "message": "我要修改密码",
+            "account_operation": {"current_password": "AccountPass123", "new_password": "NewAccountPass456"},
+        },
+    )
+    assert changed.status_code == 200
+    assert changed.json()["summary"]["facts"]["password_changed"] is True
+
+    assert (await client.post("/intent/recognize", headers=session_headers, json={"session_id": "password-session", "message": "账户信息"})).status_code == 401
+    assert (await client.post("/auth/login", json={"user_id": "demo-user", "password": "AccountPass123"})).status_code == 401
+    new_login = await client.post("/auth/login", json={"user_id": "demo-user", "password": "NewAccountPass456"})
+    assert new_login.status_code == 200
+    assert new_login.json()["access_token"] != first_token
 
 
 @pytest.mark.anyio
@@ -373,6 +413,99 @@ def test_layered_memory_keeps_complete_expired_message_when_llm_is_unavailable(t
 
     memory.clear("memory-fallback")
     assert database.latest_summary("memory-fallback") is None
+
+
+def test_account_agent_registers_verifies_changes_password_and_keeps_secrets_out_of_traces(tmp_path) -> None:
+    class NoLLM:
+        available = False
+
+        def answer(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    tools = CustomerServiceTools(database=Database(str(tmp_path / "account.db")))
+    agent = AccountAgent(
+        tools.scope("account_agent", "register_account_identity", "verify_account_identity", "change_account_password", "get_account_info"),
+        NoLLM(),
+        tools,
+    )
+
+    def run(message: str, operation: dict[str, str] | None = None) -> object:
+        return agent.run(WorkflowState(
+            session_id="account-session", user_id="demo-user", customer_no="CUST-001",
+            message=message, intent="account", intent_confidence=1.0, account_operation=operation,
+        ))
+
+    registered = run("请帮我注册账户身份", {"password": "AccountPass123"})
+    assert registered.facts["account_registered"] is True
+    assert "AccountPass123" not in str(registered.tool_calls)
+
+    verified = run("请验证我的身份", {"password": "AccountPass123"})
+    assert verified.facts["identity_verified"] is True
+    changed = run("我要修改密码", {"current_password": "AccountPass123", "new_password": "NewAccountPass456"})
+    assert changed.facts["password_changed"] is True
+    assert "NewAccountPass456" not in str(changed.tool_calls)
+    assert run("请验证我的身份", {"password": "AccountPass123"}).facts["identity_verified"] is False
+    assert run("请验证我的身份", {"password": "NewAccountPass456"}).facts["identity_verified"] is True
+
+    info = run("查看我的账户信息")
+    assert info.facts["account_found"] is True
+    profile = info.tool_calls[0]["result"]["profile"]
+    assert profile["phone"] == "138****0000"
+    assert profile["email"] == "d***@example.com"
+
+
+def test_account_request_is_routed_to_account_agent_without_persisting_password(tmp_path) -> None:
+    class NoLLM:
+        available = False
+
+        def answer(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    memory = ConversationMemory()
+    orchestrator = MultiAgentOrchestrator(memory=memory, tools=CustomerServiceTools(database=Database(str(tmp_path / "account-route.db"))), llm=NoLLM())
+
+    result = orchestrator.chat(
+        "account-route", "我要注册账户", "demo-user", "CUST-001",
+        {"password": "AccountPass123"},
+    )
+
+    assert result.agent == "account_agent"
+    assert result.status == "finish"
+    saved = memory.get_task_state("account-route")["workflow_state"]
+    assert "AccountPass123" not in saved
+
+
+def test_account_agent_uses_llm_for_tool_selection_without_sending_passwords(tmp_path) -> None:
+    class AccountActionLLM:
+        available = True
+
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+
+        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+            self.messages.append(message)
+            return '{"tool":"change_account_password"}'
+
+    database = Database(str(tmp_path / "account-llm.db"))
+    assert database.register_account("demo-user", "CUST-001", "AccountPass123")["registered"] is True
+    tools = CustomerServiceTools(database=database)
+    llm = AccountActionLLM()
+    agent = AccountAgent(
+        tools.scope("account_agent", "register_account_identity", "verify_account_identity", "change_account_password", "get_account_info"),
+        llm,
+        tools,
+    )
+
+    report = agent.run(WorkflowState(
+        session_id="account-llm", user_id="demo-user", customer_no="CUST-001",
+        message="请帮我更新登录密码", intent="account", intent_confidence=1.0,
+        account_operation={"current_password": "AccountPass123", "new_password": "NewAccountPass456"},
+    ))
+
+    assert report.facts["password_changed"] is True
+    assert report.tool_calls[0]["name"] == "change_account_password"
+    assert "AccountPass123" not in llm.messages[0]
+    assert "NewAccountPass456" not in llm.messages[0]
 
 
 def test_durable_conversation_summary_is_available_to_supervisor() -> None:
