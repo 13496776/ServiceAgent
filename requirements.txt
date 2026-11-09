@@ -2,7 +2,6 @@ fastapi
 uvicorn[standard]
 httpx
 pytest
-langgraph>=1.0,<2
 # Production RAG and memory integrations. The application has local fallbacks
 # when these optional services/models are unavailable during development.
 redis
