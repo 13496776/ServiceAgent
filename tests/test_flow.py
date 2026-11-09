@@ -554,3 +554,30 @@ def test_durable_conversation_summary_is_available_to_supervisor() -> None:
         "preferred_language": "中文",
         "notification_preferences": {"channel": "app"},
     }
+
+
+def test_langgraph_routes_each_worker_through_validator(tmp_path) -> None:
+    class NoLLM:
+        available = False
+
+        def answer(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    orchestrator = MultiAgentOrchestrator(
+        tools=CustomerServiceTools(database=Database(str(tmp_path / "graph.db"))),
+        llm=NoLLM(),
+    )
+    graph = orchestrator.graph.get_graph()
+    nodes = set(graph.nodes)
+    workers = {"knowledge_agent", "order_agent", "refund_agent", "account_agent", "handoff_agent"}
+    assert {"entry", "supervisor", "validator", "finish", *workers} <= nodes
+
+    edges = {(edge.source, edge.target) for edge in graph.edges}
+    assert {("supervisor", worker) for worker in workers} <= edges
+    assert {(worker, "validator") for worker in workers} <= edges
+    assert not any(source in workers and target in workers for source, target in edges)
+
+    result = orchestrator.chat("langgraph-order", "帮我查订单1001的物流", "demo-user", "CUST-001")
+    assert result.agent == "order_agent"
+    assert "supervisor -> order_agent" in result.trace
+    assert "validator accepted -> finish" in result.trace

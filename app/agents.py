@@ -4,8 +4,9 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .intent import FusionIntentRecognizer, IntentDecision
@@ -129,6 +130,22 @@ class AgentResult:
     termination_reason: str = "finish"
     rounds: int = 0
     summary: dict[str, Any] = field(default_factory=dict)
+
+
+class GraphState(TypedDict):
+    """LangGraph-owned execution envelope around the validated workflow state.
+
+    Account secrets stay in WorkflowState's ephemeral `account_operation` field.
+    This graph deliberately has no LangGraph checkpointer: durable checkpoints are
+    saved only after the workflow completes by `_save`, which excludes that field.
+    """
+
+    workflow: WorkflowState
+    worker_name: str
+    last_report: WorkerReport | None
+    trace: list[str]
+    all_calls: list[dict[str, Any]]
+    next_step: Literal["supervisor", "finish"]
 
 
 class BaseWorker:
@@ -609,6 +626,7 @@ class MultiAgentOrchestrator:
             "account_agent": AccountAgent(self.tools.scope("account_agent", "register_account_identity", "verify_account_identity", "change_account_password", "get_account_info"), self.llm, self.tools),
             "handoff_agent": HandoffAgent(self.tools.scope("handoff_agent", "open_handoff_ticket"), self.llm, self.tools),
         }
+        self.graph = self._build_graph()
 
     @staticmethod
     def _estimate_tokens(*parts: str) -> int:
@@ -652,6 +670,147 @@ class MultiAgentOrchestrator:
         worker = worker or self._fallback_decision(state, allowed)
         trace.append(f"supervisor -> {worker}")
         return worker
+
+    def _build_graph(self) -> Any:
+        """Compile the bounded orchestration graph with no worker-to-worker edges."""
+        graph = StateGraph(GraphState)
+        graph.add_node("entry", self._graph_entry)
+        graph.add_node("supervisor", self._graph_supervisor)
+        for agent_name in self.agents:
+            graph.add_node(agent_name, self._worker_node(agent_name))
+            graph.add_edge(agent_name, "validator")
+        graph.add_node("validator", self._graph_validator)
+        graph.add_node("finish", self._graph_finish)
+
+        graph.add_edge(START, "entry")
+        graph.add_conditional_edges("entry", self._route_entry, {"supervisor": "supervisor", "finish": "finish"})
+        graph.add_conditional_edges(
+            "supervisor",
+            self._route_worker,
+            {**{agent_name: agent_name for agent_name in self.agents}, "finish": "finish"},
+        )
+        graph.add_conditional_edges("validator", self._route_after_validation, {"supervisor": "supervisor", "finish": "finish"})
+        graph.add_edge("finish", END)
+        return graph.compile()
+
+    @staticmethod
+    def _route_entry(graph_state: GraphState) -> Literal["supervisor", "finish"]:
+        return graph_state["next_step"]
+
+    @staticmethod
+    def _route_after_validation(graph_state: GraphState) -> Literal["supervisor", "finish"]:
+        return graph_state["next_step"]
+
+    def _route_worker(self, graph_state: GraphState) -> str:
+        worker_name = graph_state["worker_name"]
+        return worker_name if worker_name in self.agents else "finish"
+
+    def _graph_entry(self, graph_state: GraphState) -> dict[str, Any]:
+        state = graph_state["workflow"].model_copy(deep=True)
+        if state.message.strip().lower() != "exit":
+            return {"workflow": state, "next_step": "supervisor"}
+        state.pending_confirmation = None
+        state.termination_reason = "explicit_exit"
+        report = WorkerReport(
+            worker="supervisor",
+            status="finish",
+            summary="用户显式终止了工作流。",
+            answer="已按 exit 终止当前 Agent 工作流；任何待确认操作均未执行。",
+        )
+        return {
+            "workflow": state,
+            "last_report": report,
+            "trace": [*graph_state["trace"], "explicit finish: exit"],
+            "next_step": "finish",
+        }
+
+    def _graph_supervisor(self, graph_state: GraphState) -> dict[str, Any]:
+        state = graph_state["workflow"].model_copy(deep=True)
+        trace = list(graph_state["trace"])
+        if state.round >= MAX_ROUNDS or state.estimated_tokens >= state.token_budget:
+            state.termination_reason = "max_rounds" if state.round >= MAX_ROUNDS else "token_budget"
+            return {"workflow": state, "worker_name": "", "trace": trace}
+        state.round += 1
+        worker_name = self._supervisor_select(state, trace)
+        return {"workflow": state, "worker_name": worker_name, "trace": trace}
+
+    def _worker_node(self, agent_name: str) -> Any:
+        def run(graph_state: GraphState) -> dict[str, Any]:
+            if graph_state["worker_name"] != agent_name:
+                raise RuntimeError("LangGraph attempted to invoke a worker outside the supervisor route")
+            report = self.agents[agent_name].run(graph_state["workflow"])
+            return {"last_report": report}
+
+        return run
+
+    def _graph_validator(self, graph_state: GraphState) -> dict[str, Any]:
+        state = graph_state["workflow"].model_copy(deep=True)
+        report = graph_state["last_report"]
+        trace = list(graph_state["trace"])
+        all_calls = list(graph_state["all_calls"])
+        if report is None:
+            state.termination_reason = "validator_rejected"
+            return {
+                "workflow": state,
+                "last_report": WorkerReport(worker="validator", status="failed", summary="缺少 Worker 结果。", answer="工作流结果缺失，已停止自动处理。"),
+                "trace": trace,
+                "all_calls": all_calls,
+                "next_step": "finish",
+            }
+
+        validation_errors = WorkflowValidator.validate(report, state)
+        if validation_errors:
+            trace.append("validator rejected: " + "; ".join(validation_errors))
+            state.validation_retries += 1
+            if state.validation_retries <= 1 and state.round < MAX_ROUNDS:
+                state.worker_summaries.append({"worker": report.worker, "status": "rejected", "summary": "; ".join(validation_errors)})
+                return {"workflow": state, "last_report": report, "trace": trace, "all_calls": all_calls, "next_step": "supervisor"}
+            state.termination_reason = "validator_rejected"
+            return {
+                "workflow": state,
+                "last_report": WorkerReport(worker=graph_state["worker_name"], status="failed", summary="校验未通过。", answer="结果未通过安全与结构化校验，已停止自动处理并建议转人工。"),
+                "trace": trace,
+                "all_calls": all_calls,
+                "next_step": "finish",
+            }
+
+        fingerprint = self._fingerprint(report)
+        if fingerprint in state.fingerprints:
+            state.termination_reason = "no_new_information"
+            trace.append("hard stop: no new information")
+            return {
+                "workflow": state,
+                "last_report": WorkerReport(worker=graph_state["worker_name"], status="failed", summary="检测到无新信息的重复工作。", answer="未获得新的有效信息，已停止重复处理；请补充信息或转人工。"),
+                "trace": trace,
+                "all_calls": all_calls,
+                "next_step": "finish",
+            }
+
+        state.fingerprints.append(fingerprint)
+        state.facts.update(report.facts)
+        state.private_facts.update(report.private_facts)
+        state.evidence = report.evidence or state.evidence
+        state.worker_summaries.append({"worker": report.worker, "status": report.status, "summary": report.summary, "facts": report.facts, "evidence": report.evidence})
+        state.pending_confirmation = report.pending_confirmation
+        all_calls.extend(report.tool_calls)
+        trace.append(f"validator accepted -> {report.status}")
+        if report.status in {"finish", "handoff", "needs_confirmation", "failed"}:
+            state.termination_reason = report.status
+            next_step: Literal["supervisor", "finish"] = "finish"
+        else:
+            next_step = "supervisor"
+        return {"workflow": state, "last_report": report, "trace": trace, "all_calls": all_calls, "next_step": next_step}
+
+    @staticmethod
+    def _graph_finish(graph_state: GraphState) -> dict[str, Any]:
+        state = graph_state["workflow"].model_copy(deep=True)
+        report = graph_state["last_report"]
+        if report is None:
+            state.termination_reason = state.termination_reason or ("max_rounds" if state.round >= MAX_ROUNDS else "token_budget")
+            report = WorkerReport(worker="supervisor", status="failed", summary="工作流未产生结果。", answer="已达到执行上限，未能完成处理。")
+        elif not state.termination_reason:
+            state.termination_reason = "max_rounds" if state.round >= MAX_ROUNDS else "token_budget"
+        return {"workflow": state, "last_report": report}
 
     @staticmethod
     def _fingerprint(report: WorkerReport) -> str:
@@ -758,57 +917,20 @@ class MultiAgentOrchestrator:
             user_profile=self._user_profile(memory_context),
             **prior,
         )
-        trace: list[str] = []
-        all_calls: list[dict[str, Any]] = []
-        last_report: WorkerReport | None = None
-
-        if message.strip().lower() == "exit":
-            state.pending_confirmation = None
-            state.termination_reason = "explicit_exit"
-            reply = "已按 exit 终止当前 Agent 工作流；任何待确认操作均未执行。"
-            self._save(state, "supervisor")
-            self.memory.add(session_id, "assistant", reply)
-            return AgentResult(reply, decision.intent, "supervisor", trace=["explicit finish: exit"], intent_confidence=decision.confidence, intent_candidates=decision.candidates, status="finished", termination_reason="explicit_exit", summary={"termination": "explicit_exit"})
-
-        while state.round < MAX_ROUNDS and state.estimated_tokens < state.token_budget:
-            state.round += 1
-            worker_name = self._supervisor_select(state, trace)
-            report = self.agents[worker_name].run(state)
-            validation_errors = WorkflowValidator.validate(report, state)
-            if validation_errors:
-                trace.append("validator rejected: " + "; ".join(validation_errors))
-                state.validation_retries += 1
-                if state.validation_retries <= 1 and state.round < MAX_ROUNDS:
-                    # The next supervisor call sees the validated-state-only summary and retries within the hard bound.
-                    state.worker_summaries.append({"worker": report.worker, "status": "rejected", "summary": "; ".join(validation_errors)})
-                    continue
-                state.termination_reason = "validator_rejected"
-                last_report = WorkerReport(worker=worker_name, status="failed", summary="校验未通过。", answer="结果未通过安全与结构化校验，已停止自动处理并建议转人工。")
-                break
-            fingerprint = self._fingerprint(report)
-            if fingerprint in state.fingerprints:
-                state.termination_reason = "no_new_information"
-                last_report = WorkerReport(worker=worker_name, status="failed", summary="检测到无新信息的重复工作。", answer="未获得新的有效信息，已停止重复处理；请补充信息或转人工。")
-                trace.append("hard stop: no new information")
-                break
-            state.fingerprints.append(fingerprint)
-            state.facts.update(report.facts)
-            state.private_facts.update(report.private_facts)
-            state.evidence = report.evidence or state.evidence
-            state.worker_summaries.append({"worker": report.worker, "status": report.status, "summary": report.summary, "facts": report.facts, "evidence": report.evidence})
-            state.pending_confirmation = report.pending_confirmation
-            all_calls.extend(report.tool_calls)
-            last_report = report
-            trace.append(f"validator accepted -> {report.status}")
-            if report.status in {"finish", "handoff", "needs_confirmation", "failed"}:
-                state.termination_reason = report.status
-                break
-
+        graph_result = self.graph.invoke({
+            "workflow": state,
+            "worker_name": "",
+            "last_report": None,
+            "trace": [],
+            "all_calls": [],
+            "next_step": "supervisor",
+        })
+        state = graph_result["workflow"]
+        last_report = graph_result["last_report"]
+        trace = graph_result["trace"]
+        all_calls = graph_result["all_calls"]
         if last_report is None:
-            state.termination_reason = "max_rounds" if state.round >= MAX_ROUNDS else "token_budget"
-            last_report = WorkerReport(worker="supervisor", status="failed", summary="工作流未产生结果。", answer="已达到执行上限，未能完成处理。")
-        elif not state.termination_reason:
-            state.termination_reason = "max_rounds" if state.round >= MAX_ROUNDS else "token_budget"
+            raise RuntimeError("LangGraph completed without a final WorkerReport")
 
         self._save(state, last_report.worker)
         self.memory.add(session_id, "assistant", last_report.answer)
@@ -821,7 +943,7 @@ class MultiAgentOrchestrator:
             tool_calls=all_calls,
             intent_confidence=decision.confidence,
             intent_candidates=decision.candidates,
-            status=last_report.status,
+            status="finished" if state.termination_reason == "explicit_exit" else last_report.status,
             termination_reason=state.termination_reason,
             rounds=state.round,
             summary={"worker": last_report.worker, "status": last_report.status, "summary": last_report.summary, "facts": last_report.facts, "evidence": last_report.evidence},
