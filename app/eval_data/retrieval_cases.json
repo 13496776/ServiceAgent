@@ -1,4 +1,9 @@
 [
   {"id": "refund-policy", "query": "已签收的订单如何退款", "expected_doc_nos": ["KB-REFUND-001"]},
-  {"id": "technical-support", "query": "产品故障应该如何提交技术支持工单", "expected_doc_nos": ["KB-TECH-001"]}
+  {"id": "refund-signed-order", "query": "订单已签收，商品没有使用，可以办理退货退款吗？", "expected_doc_nos": ["KB-REFUND-001"]},
+  {"id": "refund-in-transit", "query": "物流还在运输中，我现在能申请退款吗？", "expected_doc_nos": ["KB-REFUND-001"]},
+  {"id": "refund-eligibility", "query": "售后退款需要满足什么条件", "expected_doc_nos": ["KB-REFUND-001"]},
+  {"id": "technical-support", "query": "产品故障应该如何提交技术支持工单", "expected_doc_nos": ["KB-TECH-001"]},
+  {"id": "technical-support-materials", "query": "产品出现故障，提交技术支持时需要提供哪些材料？", "expected_doc_nos": ["KB-TECH-001"]},
+  {"id": "technical-support-ticket", "query": "软件无法使用，我怎样创建技术支持工单？", "expected_doc_nos": ["KB-TECH-001"]}
 ]

@@ -167,6 +167,8 @@ async def test_rag_and_admin_data_access(client) -> None:
     assert knowledge.json()[0]["doc_no"] == "KB-REFUND-001"
     evaluation = await client.get("/eval/retrieval", params={"k": 3})
     assert evaluation.status_code == 200
+    assert evaluation.json()["case_count"] == 7
+    assert evaluation.json()["metrics"] == {"recall_at_k": 1.0, "mrr": 1.0, "ndcg_at_k": 1.0}
 
 
 def test_owned_order_query_filters_by_order_and_authenticated_customer_in_sql(tmp_path) -> None:
