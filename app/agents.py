@@ -60,13 +60,21 @@ class AccountToolSelectionPayload(BaseModel):
     tool: Literal["register_account_identity", "verify_account_identity", "change_account_password", "get_account_info", "none"]
 
 
+class ProductRecommendationItem(BaseModel):
+    """One LLM explanation tied to a product selected by its public ID."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    product_no: str
+    recommendation_reason: str = Field(min_length=1, max_length=300)
+
+
 class ProductRecommendationPayload(BaseModel):
     """LLM selection constrained to product numbers returned by the tool."""
 
     model_config = ConfigDict(extra="forbid")
 
-    product_nos: list[str] = Field(min_length=1, max_length=3)
-    reasons: dict[str, str] = Field(default_factory=dict)
+    recommendations: list[ProductRecommendationItem] = Field(min_length=1, max_length=3)
     follow_up_question: str | None = Field(default=None, max_length=200)
 
 
@@ -208,44 +216,30 @@ class ProductRecommendationAgent(BaseWorker):
     name = "recommendation_agent"
     system_prompt = (
         "You are a product recommendation worker. The application has already retrieved the only products you may recommend. "
-        "Choose one to three product_nos only from that catalogue and give a concise reason for each choice using only its name, "
-        "category, and description. Do not invent price, stock, efficacy, safety claims, or product fields. Return strict JSON only: "
-        '{"product_nos":["catalogue product numbers"],"reasons":{"product_no":"short Chinese reason"},'
-        '"follow_up_question":"optional concise Chinese question or null"}.'
+        "Choose one to three products only from that catalogue. For every recommendation, provide product_no and a concise "
+        "recommendation_reason that explains the match using only the supplied name, category, description, and specifications. "
+        "The application renders detailed product information itself. Do not invent price, stock, efficacy, safety claims, or product fields. "
+        "Return strict JSON only: {\"recommendations\":[{\"product_no\":\"catalogue product number\",\"recommendation_reason\":\"short Chinese reason\"}],"
+        '\"follow_up_question\":null}. Keep follow_up_question null for an initial recommendation; use it only when the user explicitly asks for further help.'
     )
     _DISSATISFACTION = ("不满意", "不喜欢", "换一个", "换些", "其他推荐", "再推荐", "不合适")
-    _GENERIC_REQUEST_WORDS = ("帮我", "给我", "推荐", "选购", "商品", "产品", "一下", "什么", "我想", "请问")
     _SCENARIO_QUESTION = "您期望的使用场景是什么？例如通勤保暖、居家热敷或送礼。"
 
     @classmethod
     def _is_dissatisfied(cls, message: str) -> bool:
         return any(word in message for word in cls._DISSATISFACTION)
 
-    @classmethod
-    def _has_specific_request(cls, message: str, products: list[dict[str, Any]]) -> bool:
-        normalized = message.lower()
-        for word in cls._GENERIC_REQUEST_WORDS:
-            normalized = normalized.replace(word, "")
-        terms = re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9_-]{2,}", normalized)
-        for run in list(terms):
-            if all("\u4e00" <= char <= "\u9fff" for char in run):
-                terms.extend(run[index:index + 2] for index in range(len(run) - 1))
-        catalogue = " ".join(
-            " ".join(str(product.get(key, "")).lower() for key in ("name", "category", "description"))
-            for product in products
-        )
-        return any(term in catalogue for term in terms)
-
     @staticmethod
     def _fallback_selection(products: list[dict[str, Any]]) -> ProductRecommendationPayload:
         selected = products[:3]
         return ProductRecommendationPayload(
-            product_nos=[str(product["product_no"]) for product in selected],
-            reasons={
-                str(product["product_no"]): f"{product['category']}：{product['description']}"
+            recommendations=[
+                ProductRecommendationItem(
+                    product_no=str(product["product_no"]),
+                    recommendation_reason=f"适合 {product['category']} 场景：{product['description']}",
+                )
                 for product in selected
-            },
-            follow_up_question=ProductRecommendationAgent._SCENARIO_QUESTION,
+            ],
         )
 
     def _select(self, state: WorkflowState, products: list[dict[str, Any]]) -> ProductRecommendationPayload:
@@ -262,9 +256,8 @@ class ProductRecommendationAgent(BaseWorker):
         try:
             choice = ProductRecommendationPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
             allowed = {str(product["product_no"]) for product in products}
-            if len(set(choice.product_nos)) != len(choice.product_nos) or not set(choice.product_nos) <= allowed:
-                return fallback
-            if not set(choice.reasons) <= set(choice.product_nos):
+            product_nos = [item.product_no for item in choice.recommendations]
+            if len(set(product_nos)) != len(product_nos) or not set(product_nos) <= allowed:
                 return fallback
             return choice
         except (AttributeError, ValidationError):
@@ -281,15 +274,6 @@ class ProductRecommendationAgent(BaseWorker):
 
         found = self.tools.call("search_products", query=state.message, profile=state.user_profile, limit=5)
         products = found.data["products"]
-        explicit = self._has_specific_request(state.message, products)
-        if not explicit and not state.user_profile:
-            return WorkerReport(
-                worker=self.name,
-                status="finish",
-                summary="推荐意图存在，但缺少具体商品需求和用户画像。",
-                answer=f"我可以帮你推荐商品。{self._SCENARIO_QUESTION}",
-                tool_calls=[self._call_record(found.name, {"query": state.message, "profile_used": False}, found.data)],
-            )
         if not products:
             return WorkerReport(
                 worker=self.name,
@@ -302,17 +286,23 @@ class ProductRecommendationAgent(BaseWorker):
         choice = self._select(state, products)
         by_no = {str(product["product_no"]): product for product in products}
         lines = ["我为你挑选了以下商品："]
-        for product_no in choice.product_nos:
-            product = by_no[product_no]
-            reason = choice.reasons.get(product_no, product["description"])
-            lines.append(f"- {product['name']}（{product_no}，{product['category']}）：{reason}")
-        lines.append(choice.follow_up_question or self._SCENARIO_QUESTION)
+        for item in choice.recommendations:
+            product = by_no[item.product_no]
+            lines.extend((
+                f"- {product['name']}（商品编号：{item.product_no}）",
+                f"  分类：{product['category']}",
+                f"  商品说明：{product['description']}",
+                f"  规格与特点：{product['specifications'] or '暂无'}",
+                f"  推荐理由：{item.recommendation_reason}",
+            ))
+        if choice.follow_up_question:
+            lines.append(choice.follow_up_question)
         return WorkerReport(
             worker=self.name,
             status="finish",
-            summary=f"从受控公共目录中推荐了 {len(choice.product_nos)} 个商品。",
+            summary=f"从受控公共目录中推荐了 {len(choice.recommendations)} 个商品。",
             answer="\n".join(lines),
-            facts={"recommended_product_nos": choice.product_nos},
+            facts={"recommended_product_nos": [item.product_no for item in choice.recommendations]},
             tool_calls=[self._call_record(found.name, {"query": state.message, "profile_used": bool(state.user_profile)}, found.data)],
         )
 

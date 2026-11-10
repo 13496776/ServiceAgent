@@ -28,6 +28,7 @@ class ProductCreate(BaseModel):
     name: str = Field(min_length=1, max_length=256)
     category: str = "general"
     description: str = ""
+    specifications: str = ""
 
 
 class Product(DBModel, ProductCreate):

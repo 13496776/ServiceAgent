@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS customers (
 CREATE TABLE IF NOT EXISTS products (
   id INTEGER PRIMARY KEY AUTOINCREMENT, product_no TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+  specifications TEXT NOT NULL DEFAULT '', recommendation_priority INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS orders (
@@ -113,6 +114,7 @@ class Database:
         with self.connection() as conn:
             conn.executescript(SCHEMA)
             self._migrate_orders_quantity(conn)
+            self._migrate_products(conn)
             self._migrate_accounts(conn)
             self._migrate_memory_summaries(conn)
             self._seed(conn)
@@ -123,6 +125,15 @@ class Database:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
         if "quantity" not in columns:
             conn.execute("ALTER TABLE orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0)")
+
+    @staticmethod
+    def _migrate_products(conn: sqlite3.Connection) -> None:
+        """Add public recommendation fields to databases created before the catalogue."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(products)").fetchall()}
+        if "specifications" not in columns:
+            conn.execute("ALTER TABLE products ADD COLUMN specifications TEXT NOT NULL DEFAULT ''")
+        if "recommendation_priority" not in columns:
+            conn.execute("ALTER TABLE products ADD COLUMN recommendation_priority INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _migrate_accounts(conn: sqlite3.Connection) -> None:
@@ -152,13 +163,17 @@ class Database:
         # Public demo catalogue for the recommendation worker. Product lookup is
         # read-only and returns only these public fields.
         for product in (
-            ("WARM-001", "基础注水暖水袋", "居家保暖", "适合日常居家保暖，绒布外套触感柔和。"),
-            ("WARM-002", "可拆洗绒布暖水袋", "通勤保暖", "可拆洗绒布套，适合办公室或通勤时使用。"),
-            ("WARM-003", "长效热敷暖水袋", "热敷舒缓", "加宽贴合设计，适合居家热敷和局部保暖。"),
+            ("WARM-001", "基础注水暖水袋", "居家保暖", "适合日常居家保暖，绒布外套触感柔和。", "容量：1.5 L；材质：PVC 内胆、绒布外套；使用方式：手动注水。", 30),
+            ("WARM-002", "可拆洗绒布暖水袋", "通勤保暖", "可拆洗绒布套，适合办公室或通勤时使用。", "容量：1.8 L；外套：可拆洗绒布套；使用方式：手动注水。", 20),
+            ("WARM-003", "长效热敷暖水袋", "热敷舒缓", "加宽贴合设计，适合居家热敷和局部保暖。", "容量：2.0 L；结构：加宽贴合袋身；使用方式：手动注水。", 10),
         ):
             conn.execute(
-                "INSERT OR IGNORE INTO products(product_no,name,category,description,created_at) VALUES(?,?,?,?,?)",
+                "INSERT OR IGNORE INTO products(product_no,name,category,description,specifications,recommendation_priority,created_at) VALUES(?,?,?,?,?,?,?)",
                 (*product, now),
+            )
+            conn.execute(
+                "UPDATE products SET description=?, specifications=?, recommendation_priority=? WHERE product_no=?",
+                (product[3], product[4], product[5], product[0]),
             )
         customer = conn.execute("SELECT id FROM customers WHERE customer_no='CUST-001'").fetchone()[0]
         product = conn.execute("SELECT id FROM products WHERE product_no='PROD-001'").fetchone()[0]
@@ -422,18 +437,25 @@ class Database:
         profile_terms = self._catalog_terms(profile_text)
         with self.connection() as conn:
             rows = conn.execute(
-                "SELECT product_no,name,category,description FROM products ORDER BY product_no"
+                "SELECT product_no,name,category,description,specifications,recommendation_priority FROM products ORDER BY product_no"
             ).fetchall()
         ranked: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
-            haystack = " ".join(str(item[key]).lower() for key in ("product_no", "name", "category", "description"))
+            haystack = " ".join(str(item[key]).lower() for key in ("product_no", "name", "category", "description", "specifications"))
             query_score = sum(3 if term in item["name"].lower() else 1 for term in query_terms if term in haystack)
             profile_score = sum(1 for term in profile_terms if term in haystack)
             if query_score or profile_score:
                 ranked.append({**item, "_score": query_score * 10 + profile_score})
-        ranked.sort(key=lambda item: (-item["_score"], item["product_no"]))
-        return [{key: value for key, value in item.items() if key != "_score"} for item in ranked[:max(1, min(limit, 10))]]
+        # Generic recommendation requests have no match terms. Return the
+        # curated catalogue order so the agent can still offer three options.
+        if not ranked:
+            ranked = [{**dict(row), "_score": 0} for row in rows]
+        ranked.sort(key=lambda item: (-item["_score"], -item["recommendation_priority"], item["product_no"]))
+        return [
+            {key: value for key, value in item.items() if key not in {"_score", "recommendation_priority"}}
+            for item in ranked[:max(1, min(limit, 10))]
+        ]
 
     def active_knowledge_documents(self) -> list[dict[str, Any]]:
         """Return the canonical documents used to build the vector index."""

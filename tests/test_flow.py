@@ -56,7 +56,17 @@ async def test_product_recommendation_returns_multiple_catalogue_products_and_as
     assert body["agent"] == "recommendation_agent"
     assert {"WARM-001", "WARM-002", "WARM-003"} <= set(body["summary"]["facts"]["recommended_product_nos"])
     assert body["tool_calls"][0]["name"] == "search_products"
-    assert "使用场景" in body["reply"]
+    assert "规格与特点" in body["reply"]
+    assert "容量：1.5 L" in body["reply"]
+
+    generic = await client.post(
+        "/chat", headers=CUSTOMER_HEADERS,
+        json={"session_id": "flow-generic-recommendation", "message": "给我推荐商品"},
+    )
+    generic_body = generic.json()
+    assert generic_body["agent"] == "recommendation_agent"
+    assert {"WARM-001", "WARM-002", "WARM-003"} <= set(generic_body["summary"]["facts"]["recommended_product_nos"])
+    assert "您期望的使用场景" not in generic_body["reply"]
 
     dissatisfied = await client.post(
         "/chat", headers=CUSTOMER_HEADERS,
@@ -510,7 +520,7 @@ def test_ambiguous_recommendation_uses_sanitized_profile_and_llm_is_limited_to_c
         def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
             self.requests.append(message)
             if "catalogue" in message:
-                return '{"product_nos":["WARM-002"],"reasons":{"WARM-002":"适合办公室和通勤保暖"},"follow_up_question":"还有其他使用场景吗？"}'
+                return '{"recommendations":[{"product_no":"WARM-002","recommendation_reason":"目录说明其可拆洗绒布套适合办公室或通勤使用"}],"follow_up_question":null}'
             return '{"worker":"recommendation_agent","reason":"product request"}'
 
     database = Database(str(tmp_path / "recommendation.db"))
@@ -526,6 +536,7 @@ def test_ambiguous_recommendation_uses_sanitized_profile_and_llm_is_limited_to_c
 
     assert report.facts["recommended_product_nos"] == ["WARM-002"]
     assert "可拆洗绒布暖水袋" in report.answer
+    assert "规格与特点" in report.answer
     assert "13800000000" not in "".join(llm.requests)
     assert report.tool_calls[0]["name"] == "search_products"
 

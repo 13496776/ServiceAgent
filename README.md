@@ -7,7 +7,7 @@
 | Worker | 专属工具 | 职责 |
 |---|---|---|
 | `knowledge_agent` | `search_knowledge` | 只基于 RAG 证据回答，并引用文档编号 |
-| `recommendation_agent` | `search_products` | 从受控公共商品目录中推荐 1 至 3 个商品；意图不明确时结合已脱敏用户画像，仍缺少偏好时追问使用场景 |
+| `recommendation_agent` | `search_products` | 从受控公共商品目录中推荐 1 至 3 个商品；意图不明确时结合已脱敏用户画像，无画像时先给出目录推荐，用户不满意后追问使用场景 |
 | `order_agent` | `list_owned_orders`, `get_owned_order` | 在认证客户的订单集中定位并查询订单 |
 | `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格，由 LLM 理解确认意图后幂等提交退款 |
 | `account_agent` | `register_account_identity`, `verify_account_identity`, `change_account_password`, `get_account_info` | 为当前认证用户注册账户身份、验证身份、修改密码和查看脱敏账户信息 |
@@ -154,7 +154,7 @@ locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
 - 业务表：客户、账户凭据、产品、订单、物流、退款申请、客服工单、知识文档；
 - 数据库 API：`/db/customers`、`/db/products`、`/db/orders`、`/db/refunds`、`/db/tickets`、`/db/knowledge`；
 - RAG：`/db/knowledge/search?q=...` 检索知识文档，Knowledge Agent 将检索结果作为上下文交给 DeepSeek；
-- 商品推荐：`product_recommendation` 意图进入 `recommendation_agent`。该 Agent 只能调用只读 `search_products`，LLM 仅能从返回的目录编号中挑选商品并说明理由；没有明确商品需求且没有画像时会询问使用场景；
+- 商品推荐：`product_recommendation` 意图进入 `recommendation_agent`。该 Agent 只能调用只读 `search_products`，LLM 仅能从返回的目录编号中挑选商品并说明理由；系统固定输出名称、编号、分类、说明和规格特点。没有明确商品需求且没有画像时，先按目录优先级推荐三款；用户表示不满意后才询问使用场景；
 - 混合检索：关键词与向量召回并行执行，通过 RRF 融合、去重与重排输出最终文档；Chroma、SentenceTransformers、CrossEncoder 和 Redis 均有本地降级路径；
 - 检索评测：`GET /eval/retrieval` 输出 Recall@K、MRR、nDCG@K 和逐条用例结果；
 - 测试覆盖：启动健康检查、Agent 路由、工具调用、退款确认、人工转接、记忆和会话清理。

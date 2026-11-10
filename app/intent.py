@@ -45,6 +45,8 @@ class FusionIntentRecognizer:
         "Classify this customer-service message. Return strict JSON only: "
         '{"intent":"one of human_handoff, order_tracking, refund, account, technical_support, knowledge, product_recommendation",'
         '"order_no":"a 4+ digit order number from the message, or null"}. '
+        "Use product_recommendation when the user asks to choose, compare, find, or recommend products, including a generic "
+        "request such as 'recommend a product'. Use knowledge for policy or how-to questions. "
         "Do not infer an order number that is absent."
     )
 
