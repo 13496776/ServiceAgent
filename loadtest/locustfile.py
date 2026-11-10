@@ -83,6 +83,19 @@ class CustomerServiceUser(HttpUser):
                 response_length=0, exception=RuntimeError(f"unexpected agent: {result.get('agent')}"),
             )
 
+    @task(6)
+    def product_recommendation(self) -> None:
+        result = self._chat(
+            session_id=self._new_session("recommendation"),
+            message="帮我推荐一下暖水袋",
+            name="POST /chat [recommendation]",
+        )
+        if result is not None and result.get("agent") != "recommendation_agent":
+            self.environment.events.request.fire(
+                request_type="CHECK", name="recommendation routed to recommendation_agent", response_time=0,
+                response_length=0, exception=RuntimeError(f"unexpected agent: {result.get('agent')}"),
+            )
+
     @task(3)
     def refund_prepare_or_submit(self) -> None:
         session_id = self._new_session("refund")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import hashlib
 import hmac
@@ -148,6 +149,17 @@ class Database:
         now = utc_now()
         conn.execute("INSERT OR IGNORE INTO customers(customer_no,name,phone,email,created_at) VALUES(?,?,?,?,?)", ("CUST-001", "演示客户", "13800000000", "demo@example.com", now))
         conn.execute("INSERT OR IGNORE INTO products(product_no,name,category,description,created_at) VALUES(?,?,?,?,?)", ("PROD-001", "智能客服服务", "software", "用于客服咨询和订单处理的服务产品", now))
+        # Public demo catalogue for the recommendation worker. Product lookup is
+        # read-only and returns only these public fields.
+        for product in (
+            ("WARM-001", "基础注水暖水袋", "居家保暖", "适合日常居家保暖，绒布外套触感柔和。"),
+            ("WARM-002", "可拆洗绒布暖水袋", "通勤保暖", "可拆洗绒布套，适合办公室或通勤时使用。"),
+            ("WARM-003", "长效热敷暖水袋", "热敷舒缓", "加宽贴合设计，适合居家热敷和局部保暖。"),
+        ):
+            conn.execute(
+                "INSERT OR IGNORE INTO products(product_no,name,category,description,created_at) VALUES(?,?,?,?,?)",
+                (*product, now),
+            )
         customer = conn.execute("SELECT id FROM customers WHERE customer_no='CUST-001'").fetchone()[0]
         product = conn.execute("SELECT id FROM products WHERE product_no='PROD-001'").fetchone()[0]
         conn.execute("INSERT OR IGNORE INTO orders(order_no,customer_id,product_id,quantity,status,total_amount,refundable,placed_at,eta,address) VALUES(?,?,?,?,?,?,?,?,?,?)", ("1001", customer, product, 1, "运输中", 99.0, 0, now, "2026-10-04", "上海市浦东新区"))
@@ -384,6 +396,44 @@ class Database:
             if score:
                 results.append({"doc_no": row["doc_no"], "title": row["title"], "category": row["category"], "content": row["content"], "score": score})
         return sorted(results, key=lambda item: item["score"], reverse=True)[:limit]
+
+    @staticmethod
+    def _catalog_terms(text: str) -> list[str]:
+        """Create bounded search terms without exposing SQL to an LLM."""
+        runs = re.findall(r"[\u4e00-\u9fff]{2,}|[a-zA-Z0-9_-]{2,}", text.lower())
+        terms: list[str] = []
+        for run in runs:
+            if run not in terms:
+                terms.append(run)
+            if all("\u4e00" <= char <= "\u9fff" for char in run):
+                for index in range(len(run) - 1):
+                    part = run[index:index + 2]
+                    if part not in terms:
+                        terms.append(part)
+        return terms[:30]
+
+    def search_products(self, query: str, profile_text: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        """Rank the public product catalogue with deterministic text matching.
+
+        The caller supplies already-sanitized preference text. This method never
+        accepts a query language or arbitrary table/column names.
+        """
+        query_terms = self._catalog_terms(query)
+        profile_terms = self._catalog_terms(profile_text)
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT product_no,name,category,description FROM products ORDER BY product_no"
+            ).fetchall()
+        ranked: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            haystack = " ".join(str(item[key]).lower() for key in ("product_no", "name", "category", "description"))
+            query_score = sum(3 if term in item["name"].lower() else 1 for term in query_terms if term in haystack)
+            profile_score = sum(1 for term in profile_terms if term in haystack)
+            if query_score or profile_score:
+                ranked.append({**item, "_score": query_score * 10 + profile_score})
+        ranked.sort(key=lambda item: (-item["_score"], item["product_no"]))
+        return [{key: value for key, value in item.items() if key != "_score"} for item in ranked[:max(1, min(limit, 10))]]
 
     def active_knowledge_documents(self) -> list[dict[str, Any]]:
         """Return the canonical documents used to build the vector index."""

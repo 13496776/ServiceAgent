@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.main import app
-from app.agents import AccountAgent, HandoffAgent, MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
+from app.agents import AccountAgent, HandoffAgent, MultiAgentOrchestrator, OrderAgent, ProductRecommendationAgent, RefundAgent, WorkflowState
 from app.database import Database
 from app.intent import FusionIntentRecognizer
 from app.memory import ConversationMemory, LayeredMemory
@@ -37,10 +37,33 @@ async def test_supervisor_catalog_and_role_capabilities(client) -> None:
     assert catalog["max_tokens"] == 128000
     agents = catalog["agents"]
     assert agents["knowledge_agent"]["tools"] == ["search_knowledge"]
+    assert agents["recommendation_agent"]["tools"] == ["search_products"]
     assert agents["order_agent"]["tools"] == ["get_owned_order", "list_owned_orders"]
     assert agents["refund_agent"]["tools"] == ["prepare_refund", "submit_refund"]
     assert agents["account_agent"]["tools"] == ["change_account_password", "get_account_info", "register_account_identity", "verify_account_identity"]
     assert all(agent["system_prompt"] for agent in agents.values())
+
+
+@pytest.mark.anyio
+async def test_product_recommendation_returns_multiple_catalogue_products_and_asks_for_feedback(client) -> None:
+    response = await client.post(
+        "/chat", headers=CUSTOMER_HEADERS,
+        json={"session_id": "flow-recommendation", "message": "帮我推荐一下暖水袋"},
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["intent"] == "product_recommendation"
+    assert body["agent"] == "recommendation_agent"
+    assert {"WARM-001", "WARM-002", "WARM-003"} <= set(body["summary"]["facts"]["recommended_product_nos"])
+    assert body["tool_calls"][0]["name"] == "search_products"
+    assert "使用场景" in body["reply"]
+
+    dissatisfied = await client.post(
+        "/chat", headers=CUSTOMER_HEADERS,
+        json={"session_id": "flow-recommendation", "message": "我不喜欢这些，换一些"},
+    )
+    assert dissatisfied.json()["agent"] == "recommendation_agent"
+    assert "使用场景" in dissatisfied.json()["reply"]
 
 
 @pytest.mark.anyio
@@ -477,6 +500,36 @@ def test_account_request_is_routed_to_account_agent_without_persisting_password(
     assert "AccountPass123" not in saved
 
 
+def test_ambiguous_recommendation_uses_sanitized_profile_and_llm_is_limited_to_catalogue(tmp_path) -> None:
+    class ProductLLM:
+        available = True
+
+        def __init__(self) -> None:
+            self.requests: list[str] = []
+
+        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+            self.requests.append(message)
+            if "catalogue" in message:
+                return '{"product_nos":["WARM-002"],"reasons":{"WARM-002":"适合办公室和通勤保暖"},"follow_up_question":"还有其他使用场景吗？"}'
+            return '{"worker":"recommendation_agent","reason":"product request"}'
+
+    database = Database(str(tmp_path / "recommendation.db"))
+    database.upsert_user_profile("profile-user", {"preferred_scene": "办公室通勤", "phone": "13800000000"})
+    tools = CustomerServiceTools(database=database)
+    llm = ProductLLM()
+    agent = ProductRecommendationAgent(tools.scope("recommendation_agent", "search_products"), llm, tools)
+    report = agent.run(WorkflowState(
+        session_id="profile-recommendation", user_id="profile-user", customer_no="CUST-001",
+        message="给我推荐商品", intent="product_recommendation", intent_confidence=1.0,
+        user_profile={"preferred_scene": "办公室通勤"},
+    ))
+
+    assert report.facts["recommended_product_nos"] == ["WARM-002"]
+    assert "可拆洗绒布暖水袋" in report.answer
+    assert "13800000000" not in "".join(llm.requests)
+    assert report.tool_calls[0]["name"] == "search_products"
+
+
 def test_account_agent_uses_llm_for_tool_selection_without_sending_passwords(tmp_path) -> None:
     class AccountActionLLM:
         available = True
@@ -569,7 +622,7 @@ def test_langgraph_routes_each_worker_through_validator(tmp_path) -> None:
     )
     graph = orchestrator.graph.get_graph()
     nodes = set(graph.nodes)
-    workers = {"knowledge_agent", "order_agent", "refund_agent", "account_agent", "handoff_agent"}
+    workers = {"knowledge_agent", "recommendation_agent", "order_agent", "refund_agent", "account_agent", "handoff_agent"}
     assert {"entry", "supervisor", "validator", "finish", *workers} <= nodes
 
     edges = {(edge.source, edge.target) for edge in graph.edges}

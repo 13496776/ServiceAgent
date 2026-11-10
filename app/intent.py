@@ -24,7 +24,7 @@ class LLMIntentPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    intent: Literal["human_handoff", "order_tracking", "refund", "account", "technical_support", "knowledge"]
+    intent: Literal["human_handoff", "order_tracking", "refund", "account", "technical_support", "knowledge", "product_recommendation"]
     order_no: str | None = None
 
 
@@ -37,12 +37,13 @@ class FusionIntentRecognizer:
         "refund": ("退款", "退货", "售后", "取消订单"),
         "account": ("账户", "账号", "登录", "密码", "手机号", "会员"),
         "technical_support": ("技术", "故障", "报错", "无法使用", "工单", "崩溃"),
+        "product_recommendation": ("推荐", "选购", "买什么", "商品推荐", "产品推荐", "哪个好"),
         "knowledge": ("政策", "规则", "说明", "怎么", "如何"),
     }
 
     _LLM_PROMPT = (
         "Classify this customer-service message. Return strict JSON only: "
-        '{"intent":"one of human_handoff, order_tracking, refund, account, technical_support, knowledge",'
+        '{"intent":"one of human_handoff, order_tracking, refund, account, technical_support, knowledge, product_recommendation",'
         '"order_no":"a 4+ digit order number from the message, or null"}. '
         "Do not infer an order number that is absent."
     )
@@ -90,6 +91,12 @@ class FusionIntentRecognizer:
         if task_state and task_state.get("order_no") and any(word in message for word in ("这个", "它", "退款", "物流")):
             entities.setdefault("order_no", task_state["order_no"])
             scores["order_tracking"] += 0.8
+        if task_state and task_state.get("intent") == "product_recommendation" and any(
+            word in message for word in ("不满意", "不喜欢", "换一个", "换些", "其他", "再推荐")
+        ):
+            # A dissatisfied follow-up belongs to the recommendation dialogue;
+            # the worker will ask for the missing scenario instead of guessing.
+            scores["product_recommendation"] += 3.0
 
         if not any(scores.values()):
             scores["knowledge"] = 0.5

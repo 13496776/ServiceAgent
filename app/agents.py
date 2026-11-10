@@ -60,6 +60,16 @@ class AccountToolSelectionPayload(BaseModel):
     tool: Literal["register_account_identity", "verify_account_identity", "change_account_password", "get_account_info", "none"]
 
 
+class ProductRecommendationPayload(BaseModel):
+    """LLM selection constrained to product numbers returned by the tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    product_nos: list[str] = Field(min_length=1, max_length=3)
+    reasons: dict[str, str] = Field(default_factory=dict)
+    follow_up_question: str | None = Field(default=None, max_length=200)
+
+
 class HandoffTicketPayload(BaseModel):
     """Canonical ticket fields used to deduplicate equivalent handoff requests."""
 
@@ -189,6 +199,121 @@ class KnowledgeAgent(BaseWorker):
             answer=answer,
             evidence=evidence,
             tool_calls=[self._call_record(found.name, {"query": state.message}, found.data)],
+        )
+
+
+class ProductRecommendationAgent(BaseWorker):
+    """Recommend only from a read-only, public product catalogue."""
+
+    name = "recommendation_agent"
+    system_prompt = (
+        "You are a product recommendation worker. The application has already retrieved the only products you may recommend. "
+        "Choose one to three product_nos only from that catalogue and give a concise reason for each choice using only its name, "
+        "category, and description. Do not invent price, stock, efficacy, safety claims, or product fields. Return strict JSON only: "
+        '{"product_nos":["catalogue product numbers"],"reasons":{"product_no":"short Chinese reason"},'
+        '"follow_up_question":"optional concise Chinese question or null"}.'
+    )
+    _DISSATISFACTION = ("不满意", "不喜欢", "换一个", "换些", "其他推荐", "再推荐", "不合适")
+    _GENERIC_REQUEST_WORDS = ("帮我", "给我", "推荐", "选购", "商品", "产品", "一下", "什么", "我想", "请问")
+    _SCENARIO_QUESTION = "您期望的使用场景是什么？例如通勤保暖、居家热敷或送礼。"
+
+    @classmethod
+    def _is_dissatisfied(cls, message: str) -> bool:
+        return any(word in message for word in cls._DISSATISFACTION)
+
+    @classmethod
+    def _has_specific_request(cls, message: str, products: list[dict[str, Any]]) -> bool:
+        normalized = message.lower()
+        for word in cls._GENERIC_REQUEST_WORDS:
+            normalized = normalized.replace(word, "")
+        terms = re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9_-]{2,}", normalized)
+        for run in list(terms):
+            if all("\u4e00" <= char <= "\u9fff" for char in run):
+                terms.extend(run[index:index + 2] for index in range(len(run) - 1))
+        catalogue = " ".join(
+            " ".join(str(product.get(key, "")).lower() for key in ("name", "category", "description"))
+            for product in products
+        )
+        return any(term in catalogue for term in terms)
+
+    @staticmethod
+    def _fallback_selection(products: list[dict[str, Any]]) -> ProductRecommendationPayload:
+        selected = products[:3]
+        return ProductRecommendationPayload(
+            product_nos=[str(product["product_no"]) for product in selected],
+            reasons={
+                str(product["product_no"]): f"{product['category']}：{product['description']}"
+                for product in selected
+            },
+            follow_up_question=ProductRecommendationAgent._SCENARIO_QUESTION,
+        )
+
+    def _select(self, state: WorkflowState, products: list[dict[str, Any]]) -> ProductRecommendationPayload:
+        fallback = self._fallback_selection(products)
+        if not self.llm.available:
+            return fallback
+        request = json.dumps(
+            {"user_message": state.message, "sanitized_preferences": state.user_profile, "catalogue": products},
+            ensure_ascii=False,
+        )
+        raw = self.llm.answer(self.system_prompt, request, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
+        if not raw:
+            return fallback
+        try:
+            choice = ProductRecommendationPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
+            allowed = {str(product["product_no"]) for product in products}
+            if len(set(choice.product_nos)) != len(choice.product_nos) or not set(choice.product_nos) <= allowed:
+                return fallback
+            if not set(choice.reasons) <= set(choice.product_nos):
+                return fallback
+            return choice
+        except (AttributeError, ValidationError):
+            return fallback
+
+    def run(self, state: WorkflowState) -> WorkerReport:
+        if self._is_dissatisfied(state.message):
+            return WorkerReport(
+                worker=self.name,
+                status="finish",
+                summary="用户对上一轮推荐不满意，等待补充使用场景。",
+                answer=f"可以，我会按你的场景重新挑选。{self._SCENARIO_QUESTION}",
+            )
+
+        found = self.tools.call("search_products", query=state.message, profile=state.user_profile, limit=5)
+        products = found.data["products"]
+        explicit = self._has_specific_request(state.message, products)
+        if not explicit and not state.user_profile:
+            return WorkerReport(
+                worker=self.name,
+                status="finish",
+                summary="推荐意图存在，但缺少具体商品需求和用户画像。",
+                answer=f"我可以帮你推荐商品。{self._SCENARIO_QUESTION}",
+                tool_calls=[self._call_record(found.name, {"query": state.message, "profile_used": False}, found.data)],
+            )
+        if not products:
+            return WorkerReport(
+                worker=self.name,
+                status="finish",
+                summary="公共商品目录中没有匹配候选。",
+                answer=f"暂时没有匹配到合适的商品。{self._SCENARIO_QUESTION}",
+                tool_calls=[self._call_record(found.name, {"query": state.message, "profile_used": bool(state.user_profile)}, found.data)],
+            )
+
+        choice = self._select(state, products)
+        by_no = {str(product["product_no"]): product for product in products}
+        lines = ["我为你挑选了以下商品："]
+        for product_no in choice.product_nos:
+            product = by_no[product_no]
+            reason = choice.reasons.get(product_no, product["description"])
+            lines.append(f"- {product['name']}（{product_no}，{product['category']}）：{reason}")
+        lines.append(choice.follow_up_question or self._SCENARIO_QUESTION)
+        return WorkerReport(
+            worker=self.name,
+            status="finish",
+            summary=f"从受控公共目录中推荐了 {len(choice.product_nos)} 个商品。",
+            answer="\n".join(lines),
+            facts={"recommended_product_nos": choice.product_nos},
+            tool_calls=[self._call_record(found.name, {"query": state.message, "profile_used": bool(state.user_profile)}, found.data)],
         )
 
 
@@ -621,6 +746,7 @@ class MultiAgentOrchestrator:
         self.intent_recognizer = FusionIntentRecognizer()
         self.agents: dict[str, BaseWorker] = {
             "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "search_knowledge"), self.llm, self.tools),
+            "recommendation_agent": ProductRecommendationAgent(self.tools.scope("recommendation_agent", "search_products"), self.llm, self.tools),
             "order_agent": OrderAgent(self.tools.scope("order_agent", "list_owned_orders", "get_owned_order"), self.llm, self.tools),
             "refund_agent": RefundAgent(self.tools.scope("refund_agent", "prepare_refund", "submit_refund"), self.llm, self.tools),
             "account_agent": AccountAgent(self.tools.scope("account_agent", "register_account_identity", "verify_account_identity", "change_account_password", "get_account_info"), self.llm, self.tools),
@@ -647,6 +773,8 @@ class MultiAgentOrchestrator:
             return ["order_agent"]
         if state.intent == "account":
             return ["account_agent"]
+        if state.intent == "product_recommendation":
+            return ["recommendation_agent"]
         return ["knowledge_agent", "handoff_agent"]
 
     def _fallback_decision(self, state: WorkflowState, allowed: list[str]) -> str:

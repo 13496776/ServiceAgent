@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -50,6 +51,7 @@ class CustomerServiceTools:
         self.retriever = retriever or HybridRetriever(self.database)
         self._registry: dict[str, Callable[..., ToolResult]] = {
             "search_knowledge": self.search_knowledge,
+            "search_products": self.search_products,
             "list_owned_orders": self.list_owned_orders,
             "get_owned_order": self.get_owned_order,
             "prepare_refund": self.prepare_refund,
@@ -77,6 +79,12 @@ class CustomerServiceTools:
 
     def search_knowledge(self, query: str) -> ToolResult:
         return ToolResult("search_knowledge", self.retriever.search(query))
+
+    def search_products(self, query: str, profile: dict[str, Any] | None = None, limit: int = 5) -> ToolResult:
+        """Expose a bounded, public catalogue to the recommendation worker."""
+        safe_profile = json.dumps(profile or {}, ensure_ascii=False, sort_keys=True, default=str)[:1000]
+        products = self.database.search_products(query, safe_profile, limit)
+        return ToolResult("search_products", {"products": products})
 
     def list_owned_orders(self, customer_no: str) -> ToolResult:
         return ToolResult("list_owned_orders", self.database.list_order_candidates_for_customer(customer_no))
