@@ -186,6 +186,8 @@ class KnowledgeAgent(BaseWorker):
     system_prompt = (
         "You are the knowledge-answering worker. The application has already retrieved the evidence below. "
         "Answer only from this supplied evidence; do not rely on external knowledge or invoke any additional tools. "
+        "Data access is application-controlled: never generate SQL or request table access. Evidence items have the shape "
+        "{doc_no: string, title: string, content: string}; cite factual claims as [doc_no]. "
         "Do not expose PII, and cite every factual claim as [DOC_NO]."
     )
 
@@ -216,6 +218,10 @@ class ProductRecommendationAgent(BaseWorker):
     name = "recommendation_agent"
     system_prompt = (
         "You are a product recommendation worker. The application has already retrieved the only products you may recommend. "
+        "Data access is application-controlled: never generate SQL, table names, column names, or query text. "
+        "The supplied catalogue has the shape list[{product_no: string, name: string, category: string, description: string, specifications: string}]. "
+        "Its equivalent tool contract is search_products({query: string, profile: object, limit: integer}) -> {products: catalogue}; "
+        "this is an input/output example, not a request for you to call or write a query. "
         "Choose one to three products only from that catalogue. For every recommendation, provide product_no and a concise "
         "recommendation_reason that explains the match using only the supplied name, category, description, and specifications. "
         "The application renders detailed product information itself. Do not invent price, stock, efficacy, safety claims, or product fields. "
@@ -312,6 +318,10 @@ class OrderAgent(BaseWorker):
     system_prompt = (
         "You are the order-answering worker. The application, not you, has already authenticated the "
         "customer and queried the database with the authenticated customer number and the order number. "
+        "Never generate SQL or request database tables, columns, or query text. The authorized_order object has only these fields: "
+        "order_no:string, product_no:string, product_name:string, quantity:integer, status:string, total_amount:number, "
+        "refundable:boolean, placed_at:string, eta:string|null, carrier:string|null, tracking_no:string|null, "
+        "shipment_status:string|null, last_location:string|null, address:string|null. "
         "Answer the user's question naturally using only the supplied authorized order context. Do not invent "
         "facts, expose customer contact details, call tools, or make authorization decisions. Return strict JSON: "
         '{"answer":"Chinese answer to the user","used_fields":["field names used"]}. '
@@ -393,6 +403,7 @@ class RefundAgent(BaseWorker):
     confirmation_prompt = (
         "Decide whether the user is responding to a prepared refund. Return strict JSON only: "
         '{"action":"confirm|wait|cancel","reply":"brief Chinese reply"}. '
+        "Never generate SQL or database instructions. prepared_refund contains only {order_no:string, amount:number}. "
         "Use confirm only for an unambiguous instruction to submit this prepared refund. "
         "Questions, hesitation, conditions, or unrelated requests must be wait. A clear refusal is cancel."
     )
@@ -489,6 +500,7 @@ class AccountAgent(BaseWorker):
     tool_selection_prompt = (
         "Choose exactly one allowed account tool for the user's message. Return strict JSON only: "
         '{"tool":"register_account_identity|verify_account_identity|change_account_password|get_account_info|none"}. '
+        "Never generate SQL or database instructions; application code supplies authenticated user_id and customer_no strings separately. "
         "register_account_identity creates an account identity; verify_account_identity proves identity or checks a password; "
         "change_account_password changes or resets a password; get_account_info reads account details; none is for an unclear request."
     )
@@ -602,6 +614,7 @@ class HandoffAgent(BaseWorker):
         "Extract canonical fields for semantic deduplication of a human-support request. Return strict JSON only: "
         '{"category":"order|refund|account|technical|complaint|other",'
         '"topic":"stable_lowercase_snake_case", "order_no":"4+ digit order number or null"}. '
+        "Never generate SQL or database instructions; this output is only a typed ticket request. "
         "Use the same category and topic for paraphrases of the same problem. Do not include user names, contact details, or free-form wording."
     )
 
