@@ -18,6 +18,7 @@ from functools import lru_cache
 from fastapi import Depends, HTTPException, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from .async_runtime import run_blocking
 from .database import Database
 
 
@@ -109,7 +110,9 @@ async def current_principal(
 ) -> Principal:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail="Bearer authentication is required")
-    principal = _configured_keys().get(credentials.credentials) or _session_principal(credentials.credentials)
+    principal = _configured_keys().get(credentials.credentials)
+    if principal is None:
+        principal = await run_blocking(_session_principal, credentials.credentials)
     if principal is None:
         raise HTTPException(status_code=401, detail="Invalid API key")
     return principal

@@ -1,10 +1,14 @@
+import asyncio
 import json
+import threading
+import time
 import uuid
 
 import httpx
 import pytest
 
 from app.main import app
+from app import main as main_module
 from app.agents import AccountAgent, HandoffAgent, MultiAgentOrchestrator, OrderAgent, RefundAgent, WorkflowState
 from app.database import Database
 from app.intent import FusionIntentRecognizer
@@ -169,6 +173,25 @@ async def test_rag_and_admin_data_access(client) -> None:
     assert evaluation.status_code == 200
     assert evaluation.json()["case_count"] == 7
     assert evaluation.json()["metrics"] == {"recall_at_k": 1.0, "mrr": 1.0, "ndcg_at_k": 1.0}
+
+
+@pytest.mark.anyio
+async def test_blocking_database_work_does_not_hold_the_event_loop(client, monkeypatch) -> None:
+    """Every blocking route adapter must yield so unrelated requests stay responsive."""
+    entered = threading.Event()
+
+    def delayed_list_rows(table: str) -> list[dict[str, object]]:
+        assert table == "customers"
+        entered.set()
+        time.sleep(0.2)
+        return []
+
+    monkeypatch.setattr(main_module.database, "list_rows", delayed_list_rows)
+    slow_request = asyncio.create_task(client.get("/db/customers", headers=ADMIN_HEADERS))
+    assert await asyncio.to_thread(entered.wait, 1)
+    health = await client.get("/health")
+    assert health.status_code == 200
+    assert (await slow_request).status_code == 200
 
 
 def test_owned_order_query_filters_by_order_and_authenticated_customer_in_sql(tmp_path) -> None:
