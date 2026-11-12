@@ -5,10 +5,9 @@ from dataclasses import dataclass, field
 import asyncio
 import json
 import os
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from .async_runtime import run_blocking
-from .database import Database
+from .mcp_client import CustomerServiceMCPClient
 
 if TYPE_CHECKING:
     from .llm_runtime import LLMRuntime
@@ -144,9 +143,9 @@ class LayeredMemory:
         "Return concise plain text only."
     )
 
-    def __init__(self, short_term: MemoryStore, database: Database, max_recent_messages: int = 12, llm: "LLMRuntime | None" = None) -> None:
+    def __init__(self, short_term: MemoryStore, service: CustomerServiceMCPClient | Any, max_recent_messages: int = 12, llm: "LLMRuntime | None" = None) -> None:
         self.short_term = short_term
-        self.database = database
+        self.service = service if hasattr(service, "call") else CustomerServiceMCPClient(service.path, database_initialized=True)
         self.max_recent_messages = max_recent_messages
         self.llm = llm
 
@@ -167,7 +166,7 @@ class LayeredMemory:
             expired = messages[:-self.max_recent_messages]
             summary = await self._summarize_batch(expired)
             if summary:
-                await run_blocking(self.database.append_summary, session_id, summary)
+                await self.service.call("append_summary", session_id=session_id, summary=summary)
             await self.short_term.trim_to(session_id, self.max_recent_messages)
 
     async def get(self, session_id: str) -> list[dict[str, str]]:
@@ -175,7 +174,7 @@ class LayeredMemory:
 
     async def clear(self, session_id: str) -> None:
         await self.short_term.clear(session_id)
-        await run_blocking(self.database.clear_summary, session_id)
+        await self.service.call("clear_summary", session_id=session_id)
 
     async def get_task_state(self, session_id: str) -> dict[str, str]:
         return await self.short_term.get_task_state(session_id)
@@ -184,17 +183,22 @@ class LayeredMemory:
         await self.short_term.set_task_state(session_id, state)
 
     async def context(self, session_id: str, user_id: str) -> dict[str, object]:
-        return {"recent_messages": await self.get(session_id), "task_state": await self.get_task_state(session_id), "profile": await run_blocking(self.database.get_user_profile, user_id), "summary": await run_blocking(self.database.latest_summary, session_id)}
+        return {
+            "recent_messages": await self.get(session_id),
+            "task_state": await self.get_task_state(session_id),
+            "profile": await self.service.call("get_user_profile", user_id=user_id),
+            "summary": await self.service.call("latest_summary", session_id=session_id),
+        }
 
 
-def build_memory(database: Database | None = None, llm: "LLMRuntime | None" = None) -> MemoryStore:
+def build_memory(service: CustomerServiceMCPClient | None = None, llm: "LLMRuntime | None" = None) -> MemoryStore:
     """Prefer Redis when configured and reachable; never fail service startup if it is down."""
     url = os.getenv("REDIS_URL", "").strip()
     if url:
         try:
             short_term: MemoryStore = RedisConversationMemory(url, int(os.getenv("REDIS_SESSION_TTL_SECONDS", "86400")))
-            return LayeredMemory(short_term, database, llm=llm) if database else short_term
+            return LayeredMemory(short_term, service, llm=llm) if service else short_term
         except Exception:
             pass
     short_term = ConversationMemory()
-    return LayeredMemory(short_term, database, llm=llm) if database else short_term
+    return LayeredMemory(short_term, service, llm=llm) if service else short_term

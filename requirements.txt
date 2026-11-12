@@ -1,10 +1,10 @@
 fastapi
 uvicorn[standard]
 httpx
+mcp>=1.29,<2
 pytest
 langgraph>=1.0,<2
-# Production RAG and memory integrations. The application has local fallbacks
-# when these optional services/models are unavailable during development.
+# Optional RAG and memory integrations.
 redis
 sentence-transformers
 locust>=2.32,<3

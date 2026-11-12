@@ -13,13 +13,11 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from functools import lru_cache
 
 from fastapi import Depends, HTTPException, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .async_runtime import run_blocking
-from .database import Database
+from .mcp_client import CustomerServiceMCPClient
 
 
 @dataclass(frozen=True)
@@ -51,9 +49,11 @@ def _token_secret() -> bytes:
     return os.getenv("AUTH_TOKEN_SECRET", "development-only-change-me").encode("utf-8")
 
 
-@lru_cache(maxsize=1)
-def _account_database() -> Database:
-    return Database()
+_account_service = CustomerServiceMCPClient()
+
+
+async def close_auth_service() -> None:
+    await _account_service.aclose()
 
 
 def issue_access_token(principal: Principal, session_version: int) -> tuple[str, int]:
@@ -70,7 +70,7 @@ def issue_access_token(principal: Principal, session_version: int) -> tuple[str,
     return f"{encoded}.{_base64url_encode(signature)}", expires_at
 
 
-def _session_principal(token: str) -> Principal | None:
+async def _session_principal(token: str) -> Principal | None:
     try:
         encoded, provided_signature = token.split(".", 1)
         expected_signature = _base64url_encode(hmac.new(_token_secret(), encoded.encode("ascii"), hashlib.sha256).digest())
@@ -81,7 +81,12 @@ def _session_principal(token: str) -> Principal | None:
             return None
         if payload.get("role") != "customer" or not isinstance(payload.get("sub"), str) or not isinstance(payload.get("customer_no"), str):
             return None
-        current = _account_database().session_principal(payload["sub"], payload["customer_no"], int(payload["session_version"]))
+        current = await _account_service.call(
+            "session_principal",
+            user_id=payload["sub"],
+            customer_no=payload["customer_no"],
+            session_version=int(payload["session_version"]),
+        )
         return Principal(**current) if current else None
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None
@@ -110,7 +115,7 @@ async def current_principal(
 ) -> Principal:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail="Bearer authentication is required")
-    principal = _configured_keys().get(credentials.credentials) or await run_blocking(_session_principal, credentials.credentials)
+    principal = _configured_keys().get(credentials.credentials) or await _session_principal(credentials.credentials)
     if principal is None:
         raise HTTPException(status_code=401, detail="Invalid API key")
     return principal

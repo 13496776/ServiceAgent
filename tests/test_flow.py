@@ -311,17 +311,14 @@ async def test_owned_order_tool_creates_public_private_and_llm_boundaries_at_que
 
 
 @pytest.mark.anyio
-async def test_submit_refund_uses_the_prepared_values_without_a_second_order_lookup(tmp_path) -> None:
-    class NoSecondOrderLookup(Database):
-        def get_order_by_id(self, order_id: int) -> dict[str, object] | None:
-            raise AssertionError("refund submission must not query the order again")
-
-    database = NoSecondOrderLookup(str(tmp_path / "orders.db"))
+async def test_submit_refund_revalidates_prepared_values_in_mcp_server(tmp_path) -> None:
+    database = Database(str(tmp_path / "orders.db"))
     owned = database.get_order_for_customer("1002", "CUST-001")
     assert owned is not None
     result = (await CustomerServiceTools(database=database).submit_refund(
         db_order_id=int(owned["id"]),
         customer_id=int(owned["customer_id"]),
+        customer_no="CUST-001",
         amount=float(owned["total_amount"]),
         idempotency_key="prepared-refund-1002",
         reason="用户通过客服会话申请退款",

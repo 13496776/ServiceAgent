@@ -105,13 +105,14 @@ def utc_now() -> str:
 class Database:
     """SQLite implementation; replace this class with a PostgreSQL adapter later."""
 
-    def __init__(self, path: str | None = None) -> None:
+    def __init__(self, path: str | None = None, *, initialize: bool = True) -> None:
         self.path = path or os.getenv("DATABASE_URL", "data/customer_service.db")
         if self.path.startswith("sqlite:///"):
             self.path = self.path.removeprefix("sqlite:///")
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.initialize()
+        if initialize:
+            self.initialize()
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:

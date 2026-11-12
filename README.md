@@ -72,7 +72,7 @@ curl -X POST http://127.0.0.1:8000/auth/login \
 
 HTTP 请求通过 `await orchestrator.chat(...)` 进入 LangGraph `ainvoke`；图节点、Worker、意图识别、工具接口、分层记忆和 LLM 接口均为协程。直接在 Python 中调用这些接口或实现自定义 LLM/MemoryStore 时，也必须使用 `async def` / `await`；HTTP API 格式不变。
 
-DeepSeek 使用 `httpx.AsyncClient`，Pi 使用异步子进程并在超时或取消时终止、回收进程，Redis 使用 `redis.asyncio` 并在首次连接失败时降级到内存。SQLite 事务、PBKDF2 密码哈希和本地 RAG/Chroma 仍使用同步适配器，通过 `run_blocking` 在线程池中执行；它们不会在请求事件循环中运行，但并未替换为原生异步数据库驱动。数据库事务继续完整地在一个线程内完成，取消请求不会中断已经开始的同步事务。
+DeepSeek 使用 `httpx.AsyncClient`，Redis 使用 `redis.asyncio`。所有 SQLite、PBKDF2 与 RAG 操作均由独立的 MCP stdio Server 持有；FastAPI 与 LangGraph 只通过异步 MCP Client 调用工具，不会在应用请求事件循环中直接访问数据库。
 
 同一进程内，同一会话的聊天轮次通过异步锁串行处理；不同会话可以并发。多进程部署仍需共享存储和跨进程的会话锁或 CAS。
 
@@ -82,7 +82,7 @@ DeepSeek 使用 `httpx.AsyncClient`，Pi 使用异步子进程并在超时或取
 DATABASE_URL="$(mktemp -u /tmp/myagent-tests-XXXXXXXX.db)" RAG_USE_LOCAL_MODELS=0 python -m pytest -q -W error
 ```
 
-测试覆盖业务流程、慢模型期间的跨会话并发、慢数据库期间的健康检查、同会话顺序、Redis 异步调用及降级、模型 HTTP 错误和取消、Pi 超时和取消后的进程回收。测试中的外部模型与 Redis 使用替身，无需密钥或付费调用。
+测试覆盖业务流程、慢模型期间的跨会话并发、慢 MCP 工具期间的健康检查、同会话顺序、Redis 异步调用、模型 HTTP 错误和取消。测试中的外部模型与 Redis 使用替身，无需密钥或付费调用。
 
 ## 快速启动
 
@@ -92,7 +92,7 @@ python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 export DEEPSEEK_API_KEY='你的 DeepSeek API Key'
-# 可选：显式启用已下载的 SentenceTransformers / CrossEncoder；默认使用确定性本地降级。
+# 可选：显式启用已下载的 SentenceTransformers / CrossEncoder。
 export RAG_USE_LOCAL_MODELS=1
 uvicorn app.main:app --reload
 ```
@@ -131,7 +131,7 @@ cd code/zzh
 . .venv/bin/activate
 pip install -r requirements-loadtest.txt
 
-# 不设置 DEEPSEEK_API_KEY 时会测本地 fallback 链路；设置后会产生真实模型调用、成本和限流。
+# 压测前必须配置有效的 LLM 密钥；会产生真实模型调用、成本和限流。
 export DATABASE_URL=data/loadtest.db
 export REDIS_URL=redis://127.0.0.1:6379/1  # 推荐；未配置时会使用单进程内存会话
 uvicorn app.main:app --host 127.0.0.1 --port 8001
@@ -157,7 +157,7 @@ locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
   --headless -u 10 -r 1 -t 2m --html loadtest/reports/write-flow.html
 ```
 
-可通过 `LOADTEST_API_KEY`、`LOADTEST_USER_ID`、`LOADTEST_ORDER_NO` 和 `LOADTEST_REFUND_ORDER_NO` 覆盖演示身份与订单。运行时应观察 RPS、成功率、P50/P95/P99、错误类型、CPU/内存、SQLite 锁竞争或 Redis 延迟，以及 Agent 特有的平均轮次、fallback/Validator 拒绝率、退款确认前写入率（必须为零）和同一幂等键是否只生成一条退款。Locust 的 HTML 报告提供端到端 HTTP 指标；要分析 LLM、检索、SQL、Redis 分段耗时，生产环境还应补 OpenTelemetry/Prometheus 埋点。
+可通过 `LOADTEST_API_KEY`、`LOADTEST_USER_ID`、`LOADTEST_ORDER_NO` 和 `LOADTEST_REFUND_ORDER_NO` 覆盖演示身份与订单。运行时应观察 RPS、成功率、P50/P95/P99、错误类型、CPU/内存、MCP 工具延迟或 Redis 延迟，以及 Agent 特有的平均轮次、Validator 拒绝率、退款确认前写入率（必须为零）和同一幂等键是否只生成一条退款。Locust 的 HTML 报告提供端到端 HTTP 指标；要分析 LLM、检索、SQL、Redis 分段耗时，生产环境还应补 OpenTelemetry/Prometheus 埋点。
 
 当前 SQLite 和内存会话仅适合单进程 Demo。多 worker/多实例压测时必须配置共享 Redis，且应迁移 PostgreSQL 并为同 session 更新增加锁或 revision/CAS，避免状态 last-write-wins。
 
@@ -166,26 +166,26 @@ locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
 - FastAPI API：健康检查、Agent/工具目录、聊天、会话查询和清理；
 - 有界 Supervisor DAG：Supervisor 每轮选择一个 Worker，最多 3 轮，并经过结构化 Validator；
 - 角色能力隔离：知识、订单、退款、人工转接 Worker 有独立系统提示词和独立 ToolScope；
-- 本地工具调用：查询订单、检查退款资格；
+- MCP 工具调用：数据库、检索、账户、订单、退款与人工工单数据操作均由 `app.mcp_server` 执行；
 - 多轮记忆：按 `session_id` 保存用户和 Agent 消息；
 - 高风险动作保护：退款必须由已认证客户明确确认，并携带确认令牌和幂等键后才执行写操作；
-- DeepSeek LLM：固定调用 `deepseek-v4-flash`，通过 `DEEPSEEK_API_KEY` 注入密钥；没有密钥时使用确定性 Supervisor fallback；
-- 数据层：默认创建 `data/customer_service.db` SQLite 数据库，启动时自动建表并写入演示数据；
+- DeepSeek LLM：固定调用 `deepseek-v4-flash`，通过 `DEEPSEEK_API_KEY` 注入密钥；
+- 数据层：MCP Server 默认创建 `data/customer_service.db` SQLite 数据库，启动时自动建表并写入演示数据；
 - 业务表：客户、账户凭据、产品、订单、物流、退款申请、客服工单、知识文档；
 - 数据库 API：`/db/customers`、`/db/products`、`/db/orders`、`/db/refunds`、`/db/tickets`、`/db/knowledge`；
-- 知识 SQL：`knowledge_agent` 先生成受限只读 SQL，应用验证并参数化编译后执行，再将命中文档作为上下文交给 DeepSeek；`/db/knowledge/search?q=...` 保留为混合 RAG 检索 API；
+- 知识 SQL：`knowledge_agent` 先生成受限只读 SQL，MCP Server 验证并参数化编译后执行，再将命中文档作为上下文交给 DeepSeek；`/db/knowledge/search?q=...` 保留为 MCP 托管的混合 RAG 检索 API；
 - 商品推荐：`product_recommendation` 意图进入 `recommendation_agent`。该 Agent 只能调用只读 `search_products`，LLM 仅能从返回的目录编号中挑选商品并说明理由；系统固定输出名称、编号、分类、说明和规格特点。没有明确商品需求且没有画像时，先按目录优先级推荐三款；用户表示不满意后才询问使用场景；
 - 混合检索：关键词与向量召回并行执行，通过 RRF 融合、去重与重排输出最终文档；Chroma、SentenceTransformers、CrossEncoder 和 Redis 均有本地降级路径；
 - 检索评测：`GET /eval/retrieval` 输出 Recall@K、MRR、nDCG@K 和逐条用例结果；
 - 测试覆盖：启动健康检查、Agent 路由、工具调用、退款确认、人工转接、记忆和会话清理。
 
-当前内存存储、示例订单和本地 fallback 仅用于 Demo；生产环境应替换为 Redis/PostgreSQL、真实业务 API、MCP Server、认证/权限和审计存储。模型固定为 `deepseek-v4-flash`，不要把 API Key 写进代码或提交到 Git。
+当前内存存储与示例订单仅用于 Demo；生产环境应替换为 Redis/PostgreSQL、真实业务 API、认证/权限和审计存储。模型固定为 `deepseek-v4-flash`，不要把 API Key 写进代码或提交到 Git。
 
 ### 数据库与 RAG
 
-当前使用标准库 `sqlite3`，不要求现在就部署外部数据库。数据库路径由 `DATABASE_URL` 控制，默认是 `data/customer_service.db`。数据库访问集中在 `app/database.py`，业务输入/输出模型集中在 `app/db_models.py`，后续迁移 PostgreSQL 时可以替换 Database 实现而不改变 Agent 工具和 API Schema。
+当前使用标准库 `sqlite3`，不要求现在就部署外部数据库。数据库路径由 `DATABASE_URL` 控制，默认是 `data/customer_service.db`。数据库访问集中在 MCP Server 内的 `app/database.py`，业务输入/输出模型集中在 `app/db_models.py`；后续迁移 PostgreSQL 时可以替换 MCP Server 的 Database 实现而不改变 Agent 工具和 API Schema。
 
-结构化业务查询、知识 SQL 和 RAG 查询是三条不同链路：订单、客户、物流、退款、工单使用固定 SQL；`knowledge_agent` 可针对 `knowledge_documents` 生成受限只读 SQL；`/db/knowledge/search` 使用混合 RAG。知识 SQL 不直接执行模型文本，而是验证后编译成参数化 SQLite 查询；模型不可用或 SQL 被拒绝时，使用应用生成的安全回退查询。当前 RAG 是可运行的关键词检索基线，生产环境可以在不改接口的情况下替换为向量检索和重排序。
+结构化业务查询、知识 SQL 和 RAG 查询是三条不同链路，且均由 MCP Server 执行：订单、客户、物流、退款、工单使用固定 SQL；`knowledge_agent` 可针对 `knowledge_documents` 生成受限只读 SQL；`/db/knowledge/search` 使用混合 RAG。知识 SQL 不直接执行模型文本，而是验证后编译成参数化 SQLite 查询；SQL 被拒绝时请求会被安全拒绝。当前 RAG 是可运行的关键词检索基线，生产环境可以在不改接口的情况下替换为向量检索和重排序。
 
 ### 混合 RAG、Redis 与评测
 

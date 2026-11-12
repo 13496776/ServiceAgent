@@ -518,6 +518,7 @@ class RefundAgent(BaseWorker):
                 "submit_refund",
                 db_order_id=pending["db_order_id"],
                 customer_id=pending["customer_id"],
+                customer_no=state.customer_no,
                 amount=pending["amount"],
                 idempotency_key=pending["idempotency_key"],
                 reason=pending["reason"],
@@ -801,7 +802,7 @@ class MultiAgentOrchestrator:
     def __init__(self, memory: MemoryStore | None = None, tools: CustomerServiceTools | None = None, llm: LLMRuntime | None = None) -> None:
         self.tools = tools or CustomerServiceTools()
         self.llm = llm or build_llm_runtime()
-        self.memory = memory or build_memory(self.tools.database, self.llm)
+        self.memory = memory or build_memory(self.tools.client, self.llm)
         self.intent_recognizer = FusionIntentRecognizer()
         self.agents: dict[str, BaseWorker] = {
             "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "query_knowledge_sql"), self.llm, self.tools),

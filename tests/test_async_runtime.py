@@ -12,7 +12,6 @@ from app.agents import MultiAgentOrchestrator
 from app.database import Database
 from app.deepseek_runtime import DeepSeekRuntime
 from app.memory import RedisConversationMemory
-from app.pi_runtime import PiRuntime
 from app.tools import CustomerServiceTools
 
 
@@ -69,14 +68,14 @@ async def test_graph_allows_other_sessions_while_model_waits(tmp_path):
 @pytest.mark.anyio
 async def test_slow_sqlite_adapter_does_not_block_health(monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    original = main.database.list_rows
+    original = main.orchestrator.tools.list_rows
 
-    def slow_rows(table):
+    async def slow_rows(table):
         entered.set()
-        assert release.wait(3)
-        return original(table)
+        assert await asyncio.to_thread(release.wait, 3)
+        return await original(table)
 
-    monkeypatch.setattr(main.database, "list_rows", slow_rows)
+    monkeypatch.setattr(main.orchestrator.tools, "list_rows", slow_rows)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
         slow = asyncio.create_task(client.get("/db/orders", headers={"Authorization": "Bearer demo-admin-token"}))
         try:
@@ -129,20 +128,6 @@ async def test_redis_connection_failure_falls_back_without_blocking(monkeypatch)
 
 
 @pytest.mark.anyio
-async def test_pi_timeout_reaps_process(monkeypatch):
-    process = AsyncMock()
-    process.returncode = None
-    process.kill = lambda: setattr(process, "returncode", -9)
-    process.communicate.side_effect = [asyncio.TimeoutError(), (b"", b"")]
-    monkeypatch.setattr("shutil.which", lambda command: command)
-    spawn = AsyncMock(return_value=process)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    assert await PiRuntime(enabled=True, command="pi-test").answer("system", "hello", []) is None
-    assert process.returncode == -9
-    assert process.communicate.await_count == 2
-
-
-@pytest.mark.anyio
 async def test_model_success_and_http_failure(monkeypatch):
     async def handler(request):
         if json.loads(request.content)["messages"][-1]["content"] == "fail":
@@ -176,28 +161,3 @@ async def test_redis_operations_use_async_client(monkeypatch):
     client.ltrim.assert_awaited_once()
     client.delete.assert_awaited_once()
     client.aclose.assert_awaited_once()
-
-
-@pytest.mark.anyio
-async def test_pi_cancellation_reaps_process(monkeypatch):
-    entered = asyncio.Event()
-    process = AsyncMock()
-    process.returncode = None
-    process.kill = lambda: setattr(process, "returncode", -9)
-
-    async def communicate():
-        if process.returncode is None:
-            entered.set()
-            await asyncio.Event().wait()
-        return b"", b""
-
-    process.communicate.side_effect = communicate
-    monkeypatch.setattr("shutil.which", lambda command: command)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-    task = asyncio.create_task(PiRuntime(enabled=True, command="pi-test").answer("system", "hello", []))
-    await asyncio.wait_for(entered.wait(), 2)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert process.returncode == -9
-    assert process.communicate.await_count == 2

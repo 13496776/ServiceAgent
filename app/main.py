@@ -7,11 +7,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from .agents import MultiAgentOrchestrator
-from .auth import Principal, current_principal, issue_access_token, require_admin
+from .auth import Principal, close_auth_service, current_principal, issue_access_token, require_admin
 from .db_models import Customer, CustomerCreate, KnowledgeDocument, KnowledgeDocumentCreate, KnowledgeSearchResult, Order, OrderCreate, Product, ProductCreate, RefundCreate, RefundRequest, SupportTicket, TicketCreate
-from .async_runtime import run_blocking
-from .database import Database
-from .evaluation import RetrievalEvaluator
 from .models import ChatRequest, ChatResponse, HealthResponse, LoginRequest, LoginResponse, SessionResponse
 
 @asynccontextmanager
@@ -19,6 +16,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await orchestrator.tools.aclose()
+        await close_auth_service()
         memory = getattr(orchestrator.memory, "short_term", orchestrator.memory)
         close = getattr(memory, "aclose", None)
         if close is not None:
@@ -34,7 +33,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 orchestrator = MultiAgentOrchestrator()
-database: Database = orchestrator.tools.database
 
 
 @app.get("/")
@@ -59,7 +57,7 @@ async def _idempotency_key(value: str = Header(..., alias="Idempotency-Key", min
 
 @app.post("/auth/login", response_model=LoginResponse)
 async def login(request: LoginRequest) -> LoginResponse:
-    authenticated = await run_blocking(database.authenticate_account, request.user_id, request.password)
+    authenticated = await orchestrator.tools.client.call("authenticate_account", user_id=request.user_id, password=request.password)
     if not authenticated:
         raise HTTPException(status_code=401, detail="Invalid user ID or password")
     principal = Principal(
@@ -78,17 +76,21 @@ async def login(request: LoginRequest) -> LoginResponse:
 
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
-    return HealthResponse(status="ok", llm_available=orchestrator.llm.available, mode=getattr(orchestrator.llm, "name", "llm") if orchestrator.llm.available else "local-fallback")
+    return HealthResponse(
+        status="ok",
+        llm_available=orchestrator.llm.available,
+        mode=getattr(orchestrator.llm, "name", "llm") if orchestrator.llm.available else "unconfigured",
+    )
 
 
 @app.get("/rag/status")
 async def rag_status() -> dict[str, object]:
-    return {"retrieval": orchestrator.tools.retriever.backends, "memory": orchestrator.memory.backend, "workflow": {"topology": "supervisor-worker-dag", "max_rounds": 3, "max_tokens": 128000}}
+    return {"retrieval": await orchestrator.tools.retrieval_status(), "memory": orchestrator.memory.backend, "workflow": {"topology": "supervisor-worker-dag", "max_rounds": 3, "max_tokens": 128000}}
 
 
 @app.get("/eval/retrieval")
 async def evaluate_retrieval(k: int = 5) -> dict[str, object]:
-    return await run_blocking(RetrievalEvaluator(orchestrator.tools.retriever).evaluate_default, min(max(k, 1), 20))
+    return await orchestrator.tools.evaluate_retrieval(min(max(k, 1), 20))
 
 
 @app.get("/agents")
@@ -142,13 +144,13 @@ async def clear_session(session_id: str, principal: Principal = Depends(current_
 
 @app.get("/db/customers", response_model=list[Customer])
 async def list_customers(_: Principal = Depends(require_admin)) -> list[Customer]:
-    return [Customer.model_validate(row) for row in await run_blocking(database.list_rows, "customers")]
+    return [Customer.model_validate(row) for row in await orchestrator.tools.list_rows("customers")]
 
 
 @app.post("/db/customers", response_model=Customer, status_code=201)
 async def create_customer(request: CustomerCreate, key: str = Depends(_idempotency_key), _: Principal = Depends(require_admin)) -> Customer:
     try:
-        row, _ = await run_blocking(database.insert_idempotent, "customers", request.model_dump(), "create_customer", key)
+        row, _ = await orchestrator.tools.insert_idempotent("customers", request.model_dump(), "create_customer", key)
         return Customer.model_validate(row)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"无法创建客户：{exc}") from exc
@@ -156,13 +158,13 @@ async def create_customer(request: CustomerCreate, key: str = Depends(_idempoten
 
 @app.get("/db/products", response_model=list[Product])
 async def list_products(_: Principal = Depends(require_admin)) -> list[Product]:
-    return [Product.model_validate(row) for row in await run_blocking(database.list_rows, "products")]
+    return [Product.model_validate(row) for row in await orchestrator.tools.list_rows("products")]
 
 
 @app.post("/db/products", response_model=Product, status_code=201)
 async def create_product(request: ProductCreate, key: str = Depends(_idempotency_key), _: Principal = Depends(require_admin)) -> Product:
     try:
-        row, _ = await run_blocking(database.insert_idempotent, "products", request.model_dump(), "create_product", key)
+        row, _ = await orchestrator.tools.insert_idempotent("products", request.model_dump(), "create_product", key)
         return Product.model_validate(row)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"无法创建产品：{exc}") from exc
@@ -170,12 +172,12 @@ async def create_product(request: ProductCreate, key: str = Depends(_idempotency
 
 @app.get("/db/orders", response_model=list[Order])
 async def list_orders(_: Principal = Depends(require_admin)) -> list[Order]:
-    return [Order.model_validate(row) for row in await run_blocking(database.list_rows, "orders")]
+    return [Order.model_validate(row) for row in await orchestrator.tools.list_rows("orders")]
 
 
 @app.get("/db/orders/{order_no}")
 async def get_order(order_no: str, principal: Principal = Depends(current_principal)) -> dict[str, object]:
-    order = await run_blocking(database.get_order, order_no) if principal.role == "admin" else await run_blocking(database.get_order_for_customer, order_no, principal.customer_no or "")
+    order = await orchestrator.tools.get_order(order_no) if principal.role == "admin" else await orchestrator.tools.get_order_for_customer(order_no, principal.customer_no or "")
     if not order:
         raise HTTPException(status_code=404, detail="order not found")
     if principal.role != "admin":
@@ -189,7 +191,7 @@ async def create_order(request: OrderCreate, key: str = Depends(_idempotency_key
     try:
         values = request.model_dump()
         values["refundable"] = request.status == "已签收"
-        row, _ = await run_blocking(database.insert_idempotent, "orders", values, "create_order", key)
+        row, _ = await orchestrator.tools.insert_idempotent("orders", values, "create_order", key)
         return Order.model_validate(row)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"无法创建订单：{exc}") from exc
@@ -201,7 +203,7 @@ async def create_refund(request: RefundCreate, key: str = Depends(_idempotency_k
     try:
         values = request.model_dump()
         values["request_no"] = f"RF-admin-{hashlib.sha256(key.encode()).hexdigest()[:12]}"
-        row, _ = await run_blocking(database.insert_idempotent, "refund_requests", values, "admin_create_refund", key)
+        row, _ = await orchestrator.tools.insert_idempotent("refund_requests", values, "admin_create_refund", key)
         return RefundRequest.model_validate(row)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"无法创建退款申请：{exc}") from exc
@@ -211,19 +213,23 @@ async def create_refund(request: RefundCreate, key: str = Depends(_idempotency_k
 async def search_knowledge(q: str, limit: int = 5, _: Principal = Depends(current_principal)) -> list[KnowledgeSearchResult]:
     if not q.strip():
         raise HTTPException(status_code=400, detail="q 不能为空")
-    return [KnowledgeSearchResult.model_validate(row) for row in await run_blocking(database.search_knowledge, q, min(max(limit, 1), 20))]
+    result = await orchestrator.tools.search_knowledge(q, min(max(limit, 1), 20))
+    rows = [
+        {**row, "score": int(row.get("rerank_score", row.get("rrf_score", row.get("vector_score", 0.0))))}
+        for row in result["documents"]
+    ]
+    return [KnowledgeSearchResult.model_validate(row) for row in rows]
 
 
 @app.get("/db/knowledge", response_model=list[KnowledgeDocument])
 async def list_knowledge(_: Principal = Depends(require_admin)) -> list[KnowledgeDocument]:
-    return [KnowledgeDocument.model_validate(row) for row in await run_blocking(database.list_rows, "knowledge_documents")]
+    return [KnowledgeDocument.model_validate(row) for row in await orchestrator.tools.list_rows("knowledge_documents")]
 
 
 @app.post("/db/knowledge", response_model=KnowledgeDocument, status_code=201)
 async def create_knowledge(request: KnowledgeDocumentCreate, key: str = Depends(_idempotency_key), _: Principal = Depends(require_admin)) -> KnowledgeDocument:
     try:
-        row, _ = await run_blocking(database.insert_idempotent, "knowledge_documents", request.model_dump(), "create_knowledge", key)
-        await run_blocking(orchestrator.tools.retriever.sync_documents)
+        row, _ = await orchestrator.tools.insert_idempotent("knowledge_documents", request.model_dump(), "create_knowledge", key)
         return KnowledgeDocument.model_validate(row)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"无法创建知识文档：{exc}") from exc
@@ -231,7 +237,7 @@ async def create_knowledge(request: KnowledgeDocumentCreate, key: str = Depends(
 
 @app.get("/db/tickets", response_model=list[SupportTicket])
 async def list_tickets(_: Principal = Depends(require_admin)) -> list[SupportTicket]:
-    return [SupportTicket.model_validate(row) for row in await run_blocking(database.list_rows, "support_tickets")]
+    return [SupportTicket.model_validate(row) for row in await orchestrator.tools.list_rows("support_tickets")]
 
 
 @app.post("/db/tickets", response_model=SupportTicket, status_code=201)
@@ -239,7 +245,7 @@ async def create_ticket(request: TicketCreate, key: str = Depends(_idempotency_k
     try:
         values = request.model_dump()
         values["ticket_no"] = f"TK-admin-{hashlib.sha256(key.encode()).hexdigest()[:12]}"
-        row, _ = await run_blocking(database.insert_idempotent, "support_tickets", values, "create_ticket", key)
+        row, _ = await orchestrator.tools.insert_idempotent("support_tickets", values, "create_ticket", key)
         return SupportTicket.model_validate(row)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=f"无法创建工单：{exc}") from exc
