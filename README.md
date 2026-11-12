@@ -68,6 +68,22 @@ curl -X POST http://127.0.0.1:8000/auth/login \
 
 响应中的 `access_token` 可作为 `Authorization: Bearer <access_token>` 用于后续聊天请求。改密码后，旧密码和用旧密码取得的登录 Token 都会失效。
 
+## 异步调用链
+
+HTTP 请求通过 `await orchestrator.chat(...)` 进入 LangGraph `ainvoke`；图节点、Worker、意图识别、工具接口、分层记忆和 LLM 接口均为协程。直接在 Python 中调用这些接口或实现自定义 LLM/MemoryStore 时，也必须使用 `async def` / `await`；HTTP API 格式不变。
+
+DeepSeek 使用 `httpx.AsyncClient`，Pi 使用异步子进程并在超时或取消时终止、回收进程，Redis 使用 `redis.asyncio` 并在首次连接失败时降级到内存。SQLite 事务、PBKDF2 密码哈希和本地 RAG/Chroma 仍使用同步适配器，通过 `run_blocking` 在线程池中执行；它们不会在请求事件循环中运行，但并未替换为原生异步数据库驱动。数据库事务继续完整地在一个线程内完成，取消请求不会中断已经开始的同步事务。
+
+同一进程内，同一会话的聊天轮次通过异步锁串行处理；不同会话可以并发。多进程部署仍需共享存储和跨进程的会话锁或 CAS。
+
+运行测试时使用新的隔离数据库，避免污染演示数据：
+
+```bash
+DATABASE_URL="$(mktemp -u /tmp/myagent-tests-XXXXXXXX.db)" RAG_USE_LOCAL_MODELS=0 python -m pytest -q -W error
+```
+
+测试覆盖业务流程、慢模型期间的跨会话并发、慢数据库期间的健康检查、同会话顺序、Redis 异步调用及降级、模型 HTTP 错误和取消、Pi 超时和取消后的进程回收。测试中的外部模型与 Redis 使用替身，无需密钥或付费调用。
+
 ## 快速启动
 
 ```bash

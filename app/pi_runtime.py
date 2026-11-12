@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
+import asyncio
 from dataclasses import dataclass
 
 
@@ -24,7 +24,7 @@ class PiRuntime:
     def available(self) -> bool:
         return self.enabled and shutil.which(self.command) is not None
 
-    def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str | None:
+    async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str | None:
         if not self.available:
             return None
         prompt = {
@@ -33,19 +33,26 @@ class PiRuntime:
             "message": message,
             "max_tokens": max_tokens,
         }
+        process = None
         try:
-            completed = subprocess.run(
-                [self.command, "-p", json.dumps(prompt, ensure_ascii=False), "--mode", "json"],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-                check=False,
+            process = await asyncio.create_subprocess_exec(
+                self.command, "-p", json.dumps(prompt, ensure_ascii=False), "--mode", "json",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
-        except (OSError, subprocess.TimeoutExpired):
+            stdout, _ = await asyncio.wait_for(process.communicate(), self.timeout_seconds)
+        except (OSError, asyncio.TimeoutError):
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.communicate()
             return None
-        if completed.returncode != 0:
+        except asyncio.CancelledError:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.communicate()
+            raise
+        if process.returncode != 0:
             return None
-        output = completed.stdout.strip()
+        output = stdout.decode("utf-8", errors="replace").strip()
         if not output:
             return None
         try:

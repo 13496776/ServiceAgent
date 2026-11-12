@@ -4,8 +4,9 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
+from .async_runtime import run_blocking
 from .database import Database
 from .rag import HybridRetriever
 
@@ -28,10 +29,10 @@ class ToolScope:
     def names(self) -> list[str]:
         return sorted(self._allowed)
 
-    def call(self, name: str, **kwargs: Any) -> ToolResult:
+    async def call(self, name: str, **kwargs: Any) -> ToolResult:
         if name not in self._allowed:
             raise PermissionError(f"{self.owner} is not allowed to call {name}")
-        return self._service.call(name, **kwargs)
+        return await self._service.call(name, **kwargs)
 
 
 class CustomerServiceTools:
@@ -49,7 +50,7 @@ class CustomerServiceTools:
     def __init__(self, database: Database | None = None, retriever: HybridRetriever | None = None) -> None:
         self.database = database or Database()
         self.retriever = retriever or HybridRetriever(self.database)
-        self._registry: dict[str, Callable[..., ToolResult]] = {
+        self._registry: dict[str, Callable[..., Awaitable[ToolResult]]] = {
             "search_knowledge": self.search_knowledge,
             "search_products": self.search_products,
             "list_owned_orders": self.list_owned_orders,
@@ -72,22 +73,22 @@ class CustomerServiceTools:
             raise ValueError(f"unknown tools: {sorted(unknown)}")
         return ToolScope(self, owner, set(allowed))
 
-    def call(self, name: str, **kwargs: Any) -> ToolResult:
+    async def call(self, name: str, **kwargs: Any) -> ToolResult:
         if name not in self._registry:
             raise ValueError(f"unknown tool: {name}")
-        return self._registry[name](**kwargs)
+        return await self._registry[name](**kwargs)
 
-    def search_knowledge(self, query: str) -> ToolResult:
-        return ToolResult("search_knowledge", self.retriever.search(query))
+    async def search_knowledge(self, query: str) -> ToolResult:
+        return ToolResult("search_knowledge", await run_blocking(self.retriever.search, query))
 
-    def search_products(self, query: str, profile: dict[str, Any] | None = None, limit: int = 5) -> ToolResult:
+    async def search_products(self, query: str, profile: dict[str, Any] | None = None, limit: int = 5) -> ToolResult:
         """Expose a bounded, public catalogue to the recommendation worker."""
         safe_profile = json.dumps(profile or {}, ensure_ascii=False, sort_keys=True, default=str)[:1000]
-        products = self.database.search_products(query, safe_profile, limit)
+        products = await run_blocking(self.database.search_products, query, safe_profile, limit)
         return ToolResult("search_products", {"products": products})
 
-    def list_owned_orders(self, customer_no: str) -> ToolResult:
-        return ToolResult("list_owned_orders", self.database.list_order_candidates_for_customer(customer_no))
+    async def list_owned_orders(self, customer_no: str) -> ToolResult:
+        return ToolResult("list_owned_orders", await run_blocking(self.database.list_order_candidates_for_customer, customer_no))
 
     @staticmethod
     def _normalize_order(order: dict[str, Any]) -> dict[str, Any]:
@@ -109,14 +110,14 @@ class CustomerServiceTools:
             "llm_context": {key: normalized[key] for key in cls._ORDER_LLM_FIELDS},
         }
 
-    def get_owned_order(self, order_no: str, customer_no: str) -> ToolResult:
-        order = self.database.get_order_for_customer(order_no, customer_no)
+    async def get_owned_order(self, order_no: str, customer_no: str) -> ToolResult:
+        order = await run_blocking(self.database.get_order_for_customer, order_no, customer_no)
         if order is None:
             return ToolResult("get_owned_order", {"found": False, "order_no": order_no})
         return ToolResult("get_owned_order", {"found": True, **self._order_boundaries(order)})
 
-    def prepare_refund(self, db_order_id: int, customer_no: str) -> ToolResult:
-        order = self.database.get_order_by_id(db_order_id)
+    async def prepare_refund(self, db_order_id: int, customer_no: str) -> ToolResult:
+        order = await run_blocking(self.database.get_order_by_id, db_order_id)
         if order is None or order["customer_no"] != customer_no:
             return ToolResult("prepare_refund", {"eligible": False, "reason": "订单不存在或无权操作"})
         eligible = bool(order["refundable"])
@@ -126,17 +127,17 @@ class CustomerServiceTools:
             "private_workflow_data": {"customer_id": order["customer_id"]},
         })
 
-    def submit_refund(self, *, db_order_id: int, customer_id: int, amount: float, idempotency_key: str, reason: str) -> ToolResult:
+    async def submit_refund(self, *, db_order_id: int, customer_id: int, amount: float, idempotency_key: str, reason: str) -> ToolResult:
         """Create a refund from the already verified data stored in a pending confirmation."""
         values = {
             "request_no": f"RF-{db_order_id}-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]}",
             "order_id": db_order_id, "customer_id": customer_id, "reason": reason, "amount": amount,
         }
-        created, replayed = self.database.insert_idempotent("refund_requests", values, "refund", idempotency_key)
+        created, replayed = await run_blocking(self.database.insert_idempotent, "refund_requests", values, "refund", idempotency_key)
         return ToolResult("submit_refund", {"submitted": True, "replayed": replayed, "request_no": created["request_no"], "status": created["status"], "amount": float(created["amount"])})
 
-    def open_handoff_ticket(self, *, customer_no: str, category: str, topic: str, order_no: str | None, idempotency_key: str) -> ToolResult:
-        customer = self.database.get_customer_by_no(customer_no)
+    async def open_handoff_ticket(self, *, customer_no: str, category: str, topic: str, order_no: str | None, idempotency_key: str) -> ToolResult:
+        customer = await run_blocking(self.database.get_customer_by_no, customer_no)
         if customer is None:
             return ToolResult("open_handoff_ticket", {"created": False, "reason": "customer not found"})
         values = {
@@ -144,20 +145,20 @@ class CustomerServiceTools:
             "customer_id": customer["id"], "category": category, "subject": f"人工客服：{topic.replace('_', ' ')}",
             "description": f"semantic_topic={topic}; order_no={order_no or 'unspecified'}", "priority": "normal",
         }
-        created, replayed = self.database.insert_idempotent("support_tickets", values, "handoff", idempotency_key)
+        created, replayed = await run_blocking(self.database.insert_idempotent, "support_tickets", values, "handoff", idempotency_key)
         return ToolResult("open_handoff_ticket", {"created": True, "replayed": replayed, "ticket_no": created["ticket_no"], "status": created["status"]})
 
-    def register_account_identity(self, *, user_id: str, customer_no: str, password: str) -> ToolResult:
-        return ToolResult("register_account_identity", self.database.register_account(user_id, customer_no, password))
+    async def register_account_identity(self, *, user_id: str, customer_no: str, password: str) -> ToolResult:
+        return ToolResult("register_account_identity", await run_blocking(self.database.register_account, user_id, customer_no, password))
 
-    def verify_account_identity(self, *, user_id: str, customer_no: str, password: str) -> ToolResult:
-        return ToolResult("verify_account_identity", self.database.verify_account_identity(user_id, customer_no, password))
+    async def verify_account_identity(self, *, user_id: str, customer_no: str, password: str) -> ToolResult:
+        return ToolResult("verify_account_identity", await run_blocking(self.database.verify_account_identity, user_id, customer_no, password))
 
-    def change_account_password(self, *, user_id: str, customer_no: str, current_password: str, new_password: str) -> ToolResult:
-        return ToolResult("change_account_password", self.database.change_account_password(user_id, customer_no, current_password, new_password))
+    async def change_account_password(self, *, user_id: str, customer_no: str, current_password: str, new_password: str) -> ToolResult:
+        return ToolResult("change_account_password", await run_blocking(self.database.change_account_password, user_id, customer_no, current_password, new_password))
 
-    def get_account_info(self, *, user_id: str, customer_no: str) -> ToolResult:
-        return ToolResult("get_account_info", self.database.get_account_info(user_id, customer_no))
+    async def get_account_info(self, *, user_id: str, customer_no: str) -> ToolResult:
+        return ToolResult("get_account_info", await run_blocking(self.database.get_account_info, user_id, customer_no))
 
     @staticmethod
     def redact_pii(message: str) -> str:

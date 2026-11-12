@@ -50,9 +50,9 @@ class FusionIntentRecognizer:
         "Do not infer an order number that is absent."
     )
 
-    def recognize(self, message: str, task_state: dict[str, str] | None = None, llm: "LLMRuntime | None" = None) -> IntentDecision:
+    async def recognize(self, message: str, task_state: dict[str, str] | None = None, llm: "LLMRuntime | None" = None) -> IntentDecision:
         if llm and llm.available:
-            raw = llm.answer(self._LLM_PROMPT, message, [], max_tokens=200)
+            raw = await llm.answer(self._LLM_PROMPT, message, [], max_tokens=200)
             if raw:
                 try:
                     parsed = LLMIntentPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())

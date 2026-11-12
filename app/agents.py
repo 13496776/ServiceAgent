@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from weakref import WeakValueDictionary
+
 import hashlib
 import json
 import re
@@ -173,7 +176,7 @@ class BaseWorker:
     def __init__(self, tools: ToolScope, llm: LLMRuntime, service_tools: CustomerServiceTools) -> None:
         self.tools, self.llm, self.service_tools = tools, llm, service_tools
 
-    def run(self, state: WorkflowState) -> WorkerReport:
+    async def run(self, state: WorkflowState) -> WorkerReport:
         raise NotImplementedError
 
     @staticmethod
@@ -191,13 +194,13 @@ class KnowledgeAgent(BaseWorker):
         "Do not expose PII, and cite every factual claim as [DOC_NO]."
     )
 
-    def run(self, state: WorkflowState) -> WorkerReport:
-        found = self.tools.call("search_knowledge", query=state.message)
+    async def run(self, state: WorkflowState) -> WorkerReport:
+        found = await self.tools.call("search_knowledge", query=state.message)
         documents = found.data["documents"]
         evidence = [{"doc_no": item["doc_no"], "title": item["title"]} for item in documents]
         context = "\n".join(f"[{item['doc_no']}] {item['title']}: {item['content']}" for item in documents)
         prompt = f"{self.system_prompt}\nEvidence:\n{context or 'No evidence found.'}"
-        answer = self.llm.answer(prompt, state.message, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
+        answer = await self.llm.answer(prompt, state.message, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
         if not answer:
             answer = f"依据 [{documents[0]['doc_no']}]：{documents[0]['content']}" if documents else "当前知识库没有足够证据回答这个问题，我可以为你转人工处理。"
         if evidence and not any(item["doc_no"] in answer for item in evidence):
@@ -248,7 +251,7 @@ class ProductRecommendationAgent(BaseWorker):
             ],
         )
 
-    def _select(self, state: WorkflowState, products: list[dict[str, Any]]) -> ProductRecommendationPayload:
+    async def _select(self, state: WorkflowState, products: list[dict[str, Any]]) -> ProductRecommendationPayload:
         fallback = self._fallback_selection(products)
         if not self.llm.available:
             return fallback
@@ -256,7 +259,7 @@ class ProductRecommendationAgent(BaseWorker):
             {"user_message": state.message, "sanitized_preferences": state.user_profile, "catalogue": products},
             ensure_ascii=False,
         )
-        raw = self.llm.answer(self.system_prompt, request, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
+        raw = await self.llm.answer(self.system_prompt, request, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
         if not raw:
             return fallback
         try:
@@ -269,7 +272,7 @@ class ProductRecommendationAgent(BaseWorker):
         except (AttributeError, ValidationError):
             return fallback
 
-    def run(self, state: WorkflowState) -> WorkerReport:
+    async def run(self, state: WorkflowState) -> WorkerReport:
         if self._is_dissatisfied(state.message):
             return WorkerReport(
                 worker=self.name,
@@ -278,7 +281,7 @@ class ProductRecommendationAgent(BaseWorker):
                 answer=f"可以，我会按你的场景重新挑选。{self._SCENARIO_QUESTION}",
             )
 
-        found = self.tools.call("search_products", query=state.message, profile=state.user_profile, limit=5)
+        found = await self.tools.call("search_products", query=state.message, profile=state.user_profile, limit=5)
         products = found.data["products"]
         if not products:
             return WorkerReport(
@@ -289,7 +292,7 @@ class ProductRecommendationAgent(BaseWorker):
                 tool_calls=[self._call_record(found.name, {"query": state.message, "profile_used": bool(state.user_profile)}, found.data)],
             )
 
-        choice = self._select(state, products)
+        choice = await self._select(state, products)
         by_no = {str(product["product_no"]): product for product in products}
         lines = ["我为你挑选了以下商品："]
         for item in choice.recommendations:
@@ -336,12 +339,12 @@ class OrderAgent(BaseWorker):
             f"预计送达 {context['eta'] or '暂无'}，收货地址为 {context['address'] or '暂无'}。"
         )
 
-    def _llm_answer(self, state: WorkflowState, context: dict[str, Any]) -> str | None:
+    async def _llm_answer(self, state: WorkflowState, context: dict[str, Any]) -> str | None:
         request = json.dumps(
             {"user_intent": state.intent, "user_message": state.message, "authorized_order": context},
             ensure_ascii=False,
         )
-        raw = self.llm.answer(self.system_prompt, request, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
+        raw = await self.llm.answer(self.system_prompt, request, [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
         if not raw:
             return None
         try:
@@ -354,10 +357,10 @@ class OrderAgent(BaseWorker):
         except (AttributeError, ValidationError):
             return None
 
-    def run(self, state: WorkflowState) -> WorkerReport:
+    async def run(self, state: WorkflowState) -> WorkerReport:
         order_no = state.entities.get("order_no")
         if not order_no:
-            candidates = self.tools.call("list_owned_orders", customer_no=state.customer_no)
+            candidates = await self.tools.call("list_owned_orders", customer_no=state.customer_no)
             count = int(candidates.data["count"])
             candidate_record = self._call_record(candidates.name, {"customer_no": "authenticated"}, candidates.data)
             if count == 0:
@@ -373,7 +376,7 @@ class OrderAgent(BaseWorker):
             order_no = candidates.data["orders"][0]["order_no"]
         else:
             candidate_record = None
-        result = self.tools.call("get_owned_order", order_no=str(order_no), customer_no=state.customer_no)
+        result = await self.tools.call("get_owned_order", order_no=str(order_no), customer_no=state.customer_no)
         if not result.data["found"]:
             record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, result.data)
             return WorkerReport(worker=self.name, status="finish", summary="订单不存在或不属于当前用户。", answer=f"没有找到你有权限查看的订单 {order_no}。", tool_calls=([candidate_record] if candidate_record else []) + [record])
@@ -383,7 +386,7 @@ class OrderAgent(BaseWorker):
         record = self._call_record(result.name, {"order_no": str(order_no), "customer_no": "authenticated"}, {"found": True, **facts})
         if state.intent == "refund":
             return WorkerReport(worker=self.name, status="continue", summary="已取得并验证退款订单事实，等待退款 worker 处理。", facts=facts, private_facts=private_facts, tool_calls=[record])
-        answer = self._llm_answer(state, llm_context) or self._fallback_answer(llm_context)
+        answer = await self._llm_answer(state, llm_context) or self._fallback_answer(llm_context)
         return WorkerReport(
             worker=self.name,
             status="finish",
@@ -417,7 +420,7 @@ class RefundAgent(BaseWorker):
             return "cancel"
         return "wait"
 
-    def _confirmation_decision(self, state: WorkflowState, pending: dict[str, Any]) -> RefundConfirmationPayload:
+    async def _confirmation_decision(self, state: WorkflowState, pending: dict[str, Any]) -> RefundConfirmationPayload:
         if not self.llm.available:
             action = self._fallback_confirmation_action(state.message)
             replies = {
@@ -433,7 +436,7 @@ class RefundAgent(BaseWorker):
             },
             ensure_ascii=False,
         )
-        raw = self.llm.answer(self.confirmation_prompt, request, [], max_tokens=300)
+        raw = await self.llm.answer(self.confirmation_prompt, request, [], max_tokens=300)
         if raw:
             try:
                 return RefundConfirmationPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
@@ -450,15 +453,15 @@ class RefundAgent(BaseWorker):
         }
         return RefundConfirmationPayload(action=action, reply=replies[action])
 
-    def run(self, state: WorkflowState) -> WorkerReport:
+    async def run(self, state: WorkflowState) -> WorkerReport:
         pending = state.pending_confirmation
         if pending:
-            decision = self._confirmation_decision(state, pending)
+            decision = await self._confirmation_decision(state, pending)
             if decision.action == "cancel":
                 return WorkerReport(worker=self.name, status="finish", summary="用户取消了待确认退款。", answer=decision.reply)
             if decision.action != "confirm":
                 return WorkerReport(worker=self.name, status="needs_confirmation", summary="退款仍待 LLM 确认用户意图。", answer=decision.reply, pending_confirmation=pending)
-            result = self.tools.call(
+            result = await self.tools.call(
                 "submit_refund",
                 db_order_id=pending["db_order_id"],
                 customer_id=pending["customer_id"],
@@ -476,7 +479,7 @@ class RefundAgent(BaseWorker):
         if "db_order_id" not in state.private_facts:
             return WorkerReport(worker=self.name, status="continue", summary="退款需要先取得已验证订单事实。", answer="请先提供订单号，以便核验退款资格。")
         db_order_id = int(state.private_facts["db_order_id"])
-        prepared = self.tools.call("prepare_refund", db_order_id=db_order_id, customer_no=state.customer_no)
+        prepared = await self.tools.call("prepare_refund", db_order_id=db_order_id, customer_no=state.customer_no)
         public_prepared = {key: prepared.data[key] for key in ("eligible", "reason", "amount", "status")}
         record = self._call_record(prepared.name, {"order_authorized": True, "customer_no": "authenticated"}, public_prepared)
         if not prepared.data["eligible"]:
@@ -528,10 +531,10 @@ class AccountAgent(BaseWorker):
             return "get_account_info"
         return "none"
 
-    def _select_tool(self, state: WorkflowState) -> str:
+    async def _select_tool(self, state: WorkflowState) -> str:
         """Use the LLM for intent-to-tool selection without exposing account secrets."""
         if self.llm.available:
-            raw = self.llm.answer(self.tool_selection_prompt, json.dumps({"user_message": state.message}, ensure_ascii=False), [], max_tokens=200)
+            raw = await self.llm.answer(self.tool_selection_prompt, json.dumps({"user_message": state.message}, ensure_ascii=False), [], max_tokens=200)
             if raw:
                 try:
                     tool = AccountToolSelectionPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip()).tool
@@ -547,28 +550,28 @@ class AccountAgent(BaseWorker):
             result.data,
         )
 
-    def _register_account_identity(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
+    async def _register_account_identity(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
         password = operation.get("password")
         if not password:
             return self._missing("register_account_identity", ("password",))
-        result = self.tools.call("register_account_identity", user_id=state.user_id, customer_no=state.customer_no, password=password)
+        result = await self.tools.call("register_account_identity", user_id=state.user_id, customer_no=state.customer_no, password=password)
         answer = "账户身份已注册。" if result.data.get("registered") else f"账户身份未注册：{result.data['reason']}。"
         return WorkerReport(worker=self.name, status="finish", summary="已执行账户身份注册。", answer=answer, facts={"account_registered": bool(result.data.get("registered"))}, tool_calls=[self._record(result, "register_account_identity", state)])
 
-    def _verify_account_identity(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
+    async def _verify_account_identity(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
         password = operation.get("password")
         if not password:
             return self._missing("verify_account_identity", ("password",))
-        result = self.tools.call("verify_account_identity", user_id=state.user_id, customer_no=state.customer_no, password=password)
+        result = await self.tools.call("verify_account_identity", user_id=state.user_id, customer_no=state.customer_no, password=password)
         answer = "身份验证通过。" if result.data.get("verified") else f"身份验证未通过：{result.data['reason']}。"
         return WorkerReport(worker=self.name, status="finish", summary="已执行账户身份验证。", answer=answer, facts={"identity_verified": bool(result.data.get("verified"))}, tool_calls=[self._record(result, "verify_account_identity", state)])
 
-    def _change_account_password(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
+    async def _change_account_password(self, state: WorkflowState, operation: dict[str, str]) -> WorkerReport:
         current_password = operation.get("current_password")
         new_password = operation.get("new_password")
         if not current_password or not new_password:
             return self._missing("change_account_password", ("current_password", "new_password"))
-        result = self.tools.call(
+        result = await self.tools.call(
             "change_account_password",
             user_id=state.user_id,
             customer_no=state.customer_no,
@@ -578,8 +581,8 @@ class AccountAgent(BaseWorker):
         answer = "密码修改成功。" if result.data.get("changed") else f"密码未修改：{result.data['reason']}。"
         return WorkerReport(worker=self.name, status="finish", summary="已执行密码修改。", answer=answer, facts={"password_changed": bool(result.data.get("changed"))}, tool_calls=[self._record(result, "change_account_password", state)])
 
-    def _get_account_info(self, state: WorkflowState, _: dict[str, str]) -> WorkerReport:
-        result = self.tools.call("get_account_info", user_id=state.user_id, customer_no=state.customer_no)
+    async def _get_account_info(self, state: WorkflowState, _: dict[str, str]) -> WorkerReport:
+        result = await self.tools.call("get_account_info", user_id=state.user_id, customer_no=state.customer_no)
         if not result.data.get("found"):
             answer = "当前认证身份尚未注册账户。"
         else:
@@ -587,9 +590,9 @@ class AccountAgent(BaseWorker):
             answer = f"账户已注册，当前账户状态为 {profile['status']}。"
         return WorkerReport(worker=self.name, status="finish", summary="已读取当前认证账户信息。", answer=answer, facts={"account_found": bool(result.data.get("found"))}, tool_calls=[self._record(result, "get_account_info", state)])
 
-    def run(self, state: WorkflowState) -> WorkerReport:
+    async def run(self, state: WorkflowState) -> WorkerReport:
         operation = state.account_operation or {}
-        tool = self._select_tool(state)
+        tool = await self._select_tool(state)
         handlers = {
             "register_account_identity": self._register_account_identity,
             "verify_account_identity": self._verify_account_identity,
@@ -597,7 +600,7 @@ class AccountAgent(BaseWorker):
             "get_account_info": self._get_account_info,
         }
         if tool in handlers:
-            return handlers[tool](state, operation)
+            return await handlers[tool](state, operation)
 
         return WorkerReport(
             worker=self.name,
@@ -638,12 +641,12 @@ class HandoffAgent(BaseWorker):
         matched = re.search(r"(?:订单号|订单|单号)?\s*([0-9]{4,})", message)
         return HandoffTicketPayload(category=category, topic=topic, order_no=matched.group(1) if matched else None)
 
-    def _ticket_payload(self, state: WorkflowState) -> HandoffTicketPayload:
+    async def _ticket_payload(self, state: WorkflowState) -> HandoffTicketPayload:
         fallback = self._fallback_ticket_payload(state.message)
         if not self.llm.available:
             return fallback
         request = json.dumps({"user_message": self.service_tools.redact_pii(state.message)}, ensure_ascii=False)
-        raw = self.llm.answer(self.extraction_prompt, request, [], max_tokens=300)
+        raw = await self.llm.answer(self.extraction_prompt, request, [], max_tokens=300)
         if raw:
             try:
                 payload = HandoffTicketPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
@@ -664,10 +667,10 @@ class HandoffAgent(BaseWorker):
         digest = hashlib.sha256(json.dumps(semantic_fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         return f"handoff:{digest[:32]}"
 
-    def run(self, state: WorkflowState) -> WorkerReport:
-        ticket = self._ticket_payload(state)
+    async def run(self, state: WorkflowState) -> WorkerReport:
+        ticket = await self._ticket_payload(state)
         key = self._idempotency_key(state.customer_no, ticket)
-        result = self.tools.call(
+        result = await self.tools.call(
             "open_handoff_ticket",
             customer_no=state.customer_no,
             category=ticket.category,
@@ -756,6 +759,7 @@ class MultiAgentOrchestrator:
             "handoff_agent": HandoffAgent(self.tools.scope("handoff_agent", "open_handoff_ticket"), self.llm, self.tools),
         }
         self.graph = self._build_graph()
+        self._session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @staticmethod
     def _estimate_tokens(*parts: str) -> int:
@@ -785,10 +789,10 @@ class MultiAgentOrchestrator:
             return allowed[0]
         return "handoff_agent" if any(word in state.message for word in ("人工", "投诉", "举报")) and "handoff_agent" in allowed else allowed[0]
 
-    def _supervisor_select(self, state: WorkflowState, trace: list[str]) -> str:
+    async def _supervisor_select(self, state: WorkflowState, trace: list[str]) -> str:
         allowed = self._allowed_workers(state)
         view = state.supervisor_view(allowed)
-        raw = self.llm.answer(self.supervisor_prompt, json.dumps(view, ensure_ascii=False), [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
+        raw = await self.llm.answer(self.supervisor_prompt, json.dumps(view, ensure_ascii=False), [], max_tokens=max(1, state.token_budget - state.estimated_tokens))
         state.estimated_tokens += self._estimate_tokens(json.dumps(view, ensure_ascii=False), raw or "")
         worker = None
         if raw:
@@ -836,7 +840,7 @@ class MultiAgentOrchestrator:
         worker_name = graph_state["worker_name"]
         return worker_name if worker_name in self.agents else "finish"
 
-    def _graph_entry(self, graph_state: GraphState) -> dict[str, Any]:
+    async def _graph_entry(self, graph_state: GraphState) -> dict[str, Any]:
         state = graph_state["workflow"].model_copy(deep=True)
         if state.message.strip().lower() != "exit":
             return {"workflow": state, "next_step": "supervisor"}
@@ -855,26 +859,26 @@ class MultiAgentOrchestrator:
             "next_step": "finish",
         }
 
-    def _graph_supervisor(self, graph_state: GraphState) -> dict[str, Any]:
+    async def _graph_supervisor(self, graph_state: GraphState) -> dict[str, Any]:
         state = graph_state["workflow"].model_copy(deep=True)
         trace = list(graph_state["trace"])
         if state.round >= MAX_ROUNDS or state.estimated_tokens >= state.token_budget:
             state.termination_reason = "max_rounds" if state.round >= MAX_ROUNDS else "token_budget"
             return {"workflow": state, "worker_name": "", "trace": trace}
         state.round += 1
-        worker_name = self._supervisor_select(state, trace)
+        worker_name = await self._supervisor_select(state, trace)
         return {"workflow": state, "worker_name": worker_name, "trace": trace}
 
     def _worker_node(self, agent_name: str) -> Any:
-        def run(graph_state: GraphState) -> dict[str, Any]:
+        async def run(graph_state: GraphState) -> dict[str, Any]:
             if graph_state["worker_name"] != agent_name:
                 raise RuntimeError("LangGraph attempted to invoke a worker outside the supervisor route")
-            report = self.agents[agent_name].run(graph_state["workflow"])
+            report = await self.agents[agent_name].run(graph_state["workflow"])
             return {"last_report": report}
 
         return run
 
-    def _graph_validator(self, graph_state: GraphState) -> dict[str, Any]:
+    async def _graph_validator(self, graph_state: GraphState) -> dict[str, Any]:
         state = graph_state["workflow"].model_copy(deep=True)
         report = graph_state["last_report"]
         trace = list(graph_state["trace"])
@@ -933,7 +937,7 @@ class MultiAgentOrchestrator:
         return {"workflow": state, "last_report": report, "trace": trace, "all_calls": all_calls, "next_step": next_step}
 
     @staticmethod
-    def _graph_finish(graph_state: GraphState) -> dict[str, Any]:
+    async def _graph_finish(graph_state: GraphState) -> dict[str, Any]:
         state = graph_state["workflow"].model_copy(deep=True)
         report = graph_state["last_report"]
         if report is None:
@@ -948,8 +952,8 @@ class MultiAgentOrchestrator:
         stable = {"worker": report.worker, "status": report.status, "facts": report.facts, "private_facts": report.private_facts, "evidence": report.evidence, "pending": bool(report.pending_confirmation)}
         return hashlib.sha256(json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
-    def _load_previous(self, session_id: str) -> dict[str, Any]:
-        task_state = self.memory.get_task_state(session_id)
+    async def _load_previous(self, session_id: str) -> dict[str, Any]:
+        task_state = await self.memory.get_task_state(session_id)
         raw = task_state.get("workflow_state")
         if not raw:
             return {}
@@ -961,12 +965,12 @@ class MultiAgentOrchestrator:
         except (TypeError, json.JSONDecodeError):
             return {}
 
-    def _memory_context(self, session_id: str, user_id: str) -> dict[str, object]:
+    async def _memory_context(self, session_id: str, user_id: str) -> dict[str, object]:
         """Read optional durable context without requiring every memory backend to implement it."""
         context = getattr(self.memory, "context", None)
         if not callable(context):
             return {}
-        value = context(session_id, user_id)
+        value = await context(session_id, user_id)
         return value if isinstance(value, dict) else {}
 
     @staticmethod
@@ -1010,21 +1014,27 @@ class MultiAgentOrchestrator:
         sanitized = clean(raw)
         return sanitized if isinstance(sanitized, dict) else {}
 
-    def _save(self, state: WorkflowState, last_agent: str) -> None:
-        self.memory.set_task_state(state.session_id, {
+    async def _save(self, state: WorkflowState, last_agent: str) -> None:
+        await self.memory.set_task_state(state.session_id, {
             "intent": state.intent,
             "agent": last_agent,
             "user_id": state.user_id,
             "workflow_state": state.model_dump_json(exclude={"account_operation"}),
         })
 
-    def session_owner(self, session_id: str) -> str | None:
-        return self.memory.get_task_state(session_id).get("user_id")
+    async def session_owner(self, session_id: str) -> str | None:
+        return (await self.memory.get_task_state(session_id)).get("user_id")
 
-    def chat(self, session_id: str, message: str, user_id: str, customer_no: str, account_operation: dict[str, str] | None = None) -> AgentResult:
-        prior = self._load_previous(session_id)
+    async def chat(self, session_id: str, message: str, user_id: str, customer_no: str, account_operation: dict[str, str] | None = None) -> AgentResult:
+        # Serialize turns for one session while allowing independent sessions to overlap.
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            return await self._chat(session_id, message, user_id, customer_no, account_operation)
+
+    async def _chat(self, session_id: str, message: str, user_id: str, customer_no: str, account_operation: dict[str, str] | None = None) -> AgentResult:
+        prior = await self._load_previous(session_id)
         prior_intent = str(prior.pop("intent", ""))
-        decision: IntentDecision = self.intent_recognizer.recognize(message, {"intent": prior_intent}, self.llm)
+        decision: IntentDecision = await self.intent_recognizer.recognize(message, {"intent": prior_intent}, self.llm)
         # A structured account operation is an authenticated command, so it
         # takes precedence over free-form intent classification. A pending
         # refund remains owned by its confirmation workflow.
@@ -1033,8 +1043,8 @@ class MultiAgentOrchestrator:
         # A pending confirmation owns the next turn, even when the short confirmation text has no intent keywords.
         if prior.get("pending_confirmation") and self._is_confirmation(message):
             decision = IntentDecision("refund", 1.0, [{"intent": "refund", "score": 1.0}], {}, {"refund": 1.0})
-        self.memory.add(session_id, "user", message)
-        memory_context = self._memory_context(session_id, user_id)
+        await self.memory.add(session_id, "user", message)
+        memory_context = await self._memory_context(session_id, user_id)
         state = WorkflowState(
             session_id=session_id,
             user_id=user_id,
@@ -1048,7 +1058,7 @@ class MultiAgentOrchestrator:
             user_profile=self._user_profile(memory_context),
             **prior,
         )
-        graph_result = self.graph.invoke({
+        graph_result = await self.graph.ainvoke({
             "workflow": state,
             "worker_name": "",
             "last_report": None,
@@ -1063,8 +1073,8 @@ class MultiAgentOrchestrator:
         if last_report is None:
             raise RuntimeError("LangGraph completed without a final WorkerReport")
 
-        self._save(state, last_report.worker)
-        self.memory.add(session_id, "assistant", last_report.answer)
+        await self._save(state, last_report.worker)
+        await self.memory.add(session_id, "assistant", last_report.answer)
         return AgentResult(
             reply=last_report.answer,
             intent=state.intent,

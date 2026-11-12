@@ -22,17 +22,18 @@ class DeepSeekRuntime:
     def available(self) -> bool:
         return bool(self.api_key)
 
-    def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str | None:
+    async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str | None:
         if not self.available:
             return None
         messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": message}]
         try:
-            response = httpx.post(
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-                json={"model": self.MODEL, "messages": messages, "temperature": 0.2, "max_tokens": max_tokens, "stream": False},
-                timeout=self.timeout_seconds,
-            )
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                    json={"model": self.MODEL, "messages": messages, "temperature": 0.2, "max_tokens": max_tokens, "stream": False},
+                    timeout=self.timeout_seconds,
+                )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
             return content.strip() if isinstance(content, str) and content.strip() else None

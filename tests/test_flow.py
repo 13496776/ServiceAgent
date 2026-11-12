@@ -216,10 +216,11 @@ def test_owned_order_query_filters_by_order_and_authenticated_customer_in_sql(tm
     assert database.get_order_for_customer("1001", "CUST-OTHER") is None
 
 
-def test_owned_order_tool_creates_public_private_and_llm_boundaries_at_query_time(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_owned_order_tool_creates_public_private_and_llm_boundaries_at_query_time(tmp_path) -> None:
     tools = CustomerServiceTools(database=Database(str(tmp_path / "orders.db")))
 
-    result = tools.get_owned_order("1001", "CUST-001").data
+    result = (await tools.get_owned_order("1001", "CUST-001")).data
 
     assert set(result) == {"found", "public_summary", "private_workflow_data", "llm_context"}
     assert result["public_summary"]["order_no"] == "1001"
@@ -231,7 +232,8 @@ def test_owned_order_tool_creates_public_private_and_llm_boundaries_at_query_tim
     assert "id" not in result["llm_context"]
 
 
-def test_submit_refund_uses_the_prepared_values_without_a_second_order_lookup(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_submit_refund_uses_the_prepared_values_without_a_second_order_lookup(tmp_path) -> None:
     class NoSecondOrderLookup(Database):
         def get_order_by_id(self, order_id: int) -> dict[str, object] | None:
             raise AssertionError("refund submission must not query the order again")
@@ -239,25 +241,26 @@ def test_submit_refund_uses_the_prepared_values_without_a_second_order_lookup(tm
     database = NoSecondOrderLookup(str(tmp_path / "orders.db"))
     owned = database.get_order_for_customer("1002", "CUST-001")
     assert owned is not None
-    result = CustomerServiceTools(database=database).submit_refund(
+    result = (await CustomerServiceTools(database=database).submit_refund(
         db_order_id=int(owned["id"]),
         customer_id=int(owned["customer_id"]),
         amount=float(owned["total_amount"]),
         idempotency_key="prepared-refund-1002",
         reason="用户通过客服会话申请退款",
-    ).data
+    )).data
 
     assert result["submitted"] is True
 
 
-def test_refund_agent_uses_a_structured_llm_confirmation_before_submitting(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_refund_agent_uses_a_structured_llm_confirmation_before_submitting(tmp_path) -> None:
     class ConfirmationLLM:
         available = True
 
         def __init__(self) -> None:
             self.calls: list[tuple[str, str]] = []
 
-        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
             self.calls.append((system_prompt, message))
             return '{"action":"confirm","reply":"可以，提交退款。"}'
 
@@ -277,43 +280,45 @@ def test_refund_agent_uses_a_structured_llm_confirmation_before_submitting(tmp_p
         },
     )
 
-    report = agent.run(state)
+    report = (await agent.run(state))
 
     assert report.status == "finish"
     assert report.tool_calls[0]["name"] == "submit_refund"
     assert json.loads(llm.calls[0][1])["user_message"] == "可以，帮我提交吧"
 
 
-def test_handoff_agent_deduplicates_semantically_equivalent_llm_extractions(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_handoff_agent_deduplicates_semantically_equivalent_llm_extractions(tmp_path) -> None:
     class HandoffLLM:
         available = True
 
-        def answer(self, *args: object, **kwargs: object) -> str:
+        async def answer(self, *args: object, **kwargs: object) -> str:
             return '{"category":"order","topic":"delivery_tracking","order_no":"1001"}'
 
     tools = CustomerServiceTools(database=Database(str(tmp_path / "handoff.db")))
     agent = HandoffAgent(tools.scope("handoff_agent", "open_handoff_ticket"), HandoffLLM(), tools)
-    first = agent.run(WorkflowState(
+    first = (await agent.run(WorkflowState(
         session_id="handoff-a", user_id="demo-user", customer_no="CUST-001",
         message="订单1001物流两天没有更新，请转人工。", intent="human_handoff", intent_confidence=1.0,
-    ))
-    second = agent.run(WorkflowState(
+    )))
+    second = (await agent.run(WorkflowState(
         session_id="handoff-b", user_id="demo-user", customer_no="CUST-001",
         message="请人工客服帮我看看订单1001为什么物流停滞。", intent="human_handoff", intent_confidence=1.0,
-    ))
+    )))
 
     assert first.facts["ticket_no"] == second.facts["ticket_no"]
     assert second.tool_calls[0]["result"]["replayed"] is True
 
 
-def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_output(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_output(tmp_path) -> None:
     class OrderAnswerLLM:
         available = True
 
         def __init__(self) -> None:
             self.calls: list[tuple[str, str]] = []
 
-        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
             self.calls.append((system_prompt, message))
             return '{"answer":"订单正在运输中，最新位置是上海转运中心。","used_fields":["shipment_status","last_location"]}'
 
@@ -327,7 +332,7 @@ def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_
         entities={"order_no": "1001"},
     )
 
-    report = agent.run(state)
+    report = (await agent.run(state))
 
     assert report.answer == "订单正在运输中，最新位置是上海转运中心。"
     context = json.loads(llm.calls[0][1])
@@ -338,11 +343,12 @@ def test_order_agent_gives_authorized_database_context_to_llm_and_validates_its_
     assert "address" not in str(report.tool_calls)
 
 
-def test_order_agent_uses_the_only_owned_order_when_order_number_is_omitted(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_order_agent_uses_the_only_owned_order_when_order_number_is_omitted(tmp_path) -> None:
     class NoLLM:
         available = False
 
-        def answer(self, *args: object, **kwargs: object) -> None:
+        async def answer(self, *args: object, **kwargs: object) -> None:
             return None
 
     database = Database(str(tmp_path / "single-order.db"))
@@ -355,17 +361,18 @@ def test_order_agent_uses_the_only_owned_order_when_order_number_is_omitted(tmp_
         message="查看当前物流的位置", intent="order_tracking", intent_confidence=1.0,
     )
 
-    report = agent.run(state)
+    report = (await agent.run(state))
 
     assert "上海转运中心" in report.answer
     assert [call["name"] for call in report.tool_calls] == ["list_owned_orders", "get_owned_order"]
 
 
-def test_order_agent_requests_an_order_number_only_when_owned_orders_are_ambiguous(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_order_agent_requests_an_order_number_only_when_owned_orders_are_ambiguous(tmp_path) -> None:
     class NoLLM:
         available = False
 
-        def answer(self, *args: object, **kwargs: object) -> None:
+        async def answer(self, *args: object, **kwargs: object) -> None:
             return None
 
     database = Database(str(tmp_path / "multiple-orders.db"))
@@ -376,45 +383,48 @@ def test_order_agent_requests_an_order_number_only_when_owned_orders_are_ambiguo
         message="查看当前物流的位置", intent="order_tracking", intent_confidence=1.0,
     )
 
-    report = agent.run(state)
+    report = (await agent.run(state))
 
     assert "2 笔订单" in report.answer
     assert [call["name"] for call in report.tool_calls] == ["list_owned_orders"]
 
 
-def test_intent_recognizer_uses_a_valid_llm_result_without_evaluating_rules() -> None:
+@pytest.mark.anyio
+async def test_intent_recognizer_uses_a_valid_llm_result_without_evaluating_rules() -> None:
     class IntentLLM:
         available = True
 
-        def answer(self, *args: object, **kwargs: object) -> str:
+        async def answer(self, *args: object, **kwargs: object) -> str:
             return '{"intent":"order_tracking","order_no":"1001"}'
 
-    decision = FusionIntentRecognizer().recognize("查看订单1001的物流", llm=IntentLLM())
+    decision = (await FusionIntentRecognizer().recognize("查看订单1001的物流", llm=IntentLLM()))
 
     assert decision.intent == "order_tracking"
     assert decision.entities["order_no"] == "1001"
     assert decision.signals["llm"] == 1.0
 
 
-def test_intent_recognizer_uses_rules_when_llm_is_unavailable() -> None:
+@pytest.mark.anyio
+async def test_intent_recognizer_uses_rules_when_llm_is_unavailable() -> None:
     class UnavailableLLM:
         available = False
 
-    decision = FusionIntentRecognizer().recognize("查看订单1001的物流", llm=UnavailableLLM())
+    decision = (await FusionIntentRecognizer().recognize("查看订单1001的物流", llm=UnavailableLLM()))
 
     assert decision.intent == "order_tracking"
     assert decision.entities["order_no"] == "1001"
     assert "llm" not in decision.signals
 
 
-def test_layered_memory_slides_the_short_window_and_appends_summary_batches(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_layered_memory_slides_the_short_window_and_appends_summary_batches(tmp_path) -> None:
     class SummaryLLM:
         available = True
 
         def __init__(self) -> None:
             self.calls: list[str] = []
 
-        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
             self.calls.append(message)
             return f"摘要-{len(self.calls)}"
 
@@ -423,38 +433,40 @@ def test_layered_memory_slides_the_short_window_and_appends_summary_batches(tmp_
     llm = SummaryLLM()
     memory = LayeredMemory(short_term, database, max_recent_messages=2, llm=llm)
 
-    memory.add("memory-session", "user", "第一条：我要查询订单1001的物流")
-    memory.add("memory-session", "assistant", "第二条：正在查询")
-    memory.add("memory-session", "user", "第三条：请告诉我最新位置")
-    memory.add("memory-session", "assistant", "第四条：物流在上海转运中心")
+    (await memory.add("memory-session", "user", "第一条：我要查询订单1001的物流"))
+    (await memory.add("memory-session", "assistant", "第二条：正在查询"))
+    (await memory.add("memory-session", "user", "第三条：请告诉我最新位置"))
+    (await memory.add("memory-session", "assistant", "第四条：物流在上海转运中心"))
 
-    assert [item["content"] for item in memory.get("memory-session")] == ["第三条：请告诉我最新位置", "第四条：物流在上海转运中心"]
-    assert [item["content"] for item in short_term.get("memory-session")] == ["第三条：请告诉我最新位置", "第四条：物流在上海转运中心"]
+    assert [item["content"] for item in (await memory.get("memory-session"))] == ["第三条：请告诉我最新位置", "第四条：物流在上海转运中心"]
+    assert [item["content"] for item in (await short_term.get("memory-session"))] == ["第三条：请告诉我最新位置", "第四条：物流在上海转运中心"]
     assert llm.calls == ["user: 第一条：我要查询订单1001的物流", "assistant: 第二条：正在查询"]
     assert database.latest_summary("memory-session") == "摘要-1\n\n摘要-2"
     with database.connection() as conn:
         assert conn.execute("SELECT COUNT(*) AS count FROM memory_summaries WHERE session_id=?", ("memory-session",)).fetchone()["count"] == 1
 
 
-def test_layered_memory_keeps_complete_expired_message_when_llm_is_unavailable(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_layered_memory_keeps_complete_expired_message_when_llm_is_unavailable(tmp_path) -> None:
     message = "订单1001物流长时间没有更新，需要人工协助处理。" + "补充信息。" * 30
     database = Database(str(tmp_path / "memory-fallback.db"))
     memory = LayeredMemory(ConversationMemory(), database, max_recent_messages=1)
 
-    memory.add("memory-fallback", "user", message)
-    memory.add("memory-fallback", "assistant", "已收到")
+    (await memory.add("memory-fallback", "user", message))
+    (await memory.add("memory-fallback", "assistant", "已收到"))
 
     assert database.latest_summary("memory-fallback") == f"user: {message}"
 
-    memory.clear("memory-fallback")
+    (await memory.clear("memory-fallback"))
     assert database.latest_summary("memory-fallback") is None
 
 
-def test_account_agent_registers_verifies_changes_password_and_keeps_secrets_out_of_traces(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_account_agent_registers_verifies_changes_password_and_keeps_secrets_out_of_traces(tmp_path) -> None:
     class NoLLM:
         available = False
 
-        def answer(self, *args: object, **kwargs: object) -> None:
+        async def answer(self, *args: object, **kwargs: object) -> None:
             return None
 
     tools = CustomerServiceTools(database=Database(str(tmp_path / "account.db")))
@@ -464,60 +476,62 @@ def test_account_agent_registers_verifies_changes_password_and_keeps_secrets_out
         tools,
     )
 
-    def run(message: str, operation: dict[str, str] | None = None) -> object:
-        return agent.run(WorkflowState(
+    async def run(message: str, operation: dict[str, str] | None = None) -> object:
+        return (await agent.run(WorkflowState(
             session_id="account-session", user_id="demo-user", customer_no="CUST-001",
             message=message, intent="account", intent_confidence=1.0, account_operation=operation,
-        ))
+        )))
 
-    registered = run("请帮我注册账户身份", {"password": "AccountPass123"})
+    registered = (await run("请帮我注册账户身份", {"password": "AccountPass123"}))
     assert registered.facts["account_registered"] is True
     assert "AccountPass123" not in str(registered.tool_calls)
 
-    verified = run("请验证我的身份", {"password": "AccountPass123"})
+    verified = (await run("请验证我的身份", {"password": "AccountPass123"}))
     assert verified.facts["identity_verified"] is True
-    changed = run("我要修改密码", {"current_password": "AccountPass123", "new_password": "NewAccountPass456"})
+    changed = (await run("我要修改密码", {"current_password": "AccountPass123", "new_password": "NewAccountPass456"}))
     assert changed.facts["password_changed"] is True
     assert "NewAccountPass456" not in str(changed.tool_calls)
-    assert run("请验证我的身份", {"password": "AccountPass123"}).facts["identity_verified"] is False
-    assert run("请验证我的身份", {"password": "NewAccountPass456"}).facts["identity_verified"] is True
+    assert (await run("请验证我的身份", {"password": "AccountPass123"})).facts["identity_verified"] is False
+    assert (await run("请验证我的身份", {"password": "NewAccountPass456"})).facts["identity_verified"] is True
 
-    info = run("查看我的账户信息")
+    info = (await run("查看我的账户信息"))
     assert info.facts["account_found"] is True
     profile = info.tool_calls[0]["result"]["profile"]
     assert profile["phone"] == "138****0000"
     assert profile["email"] == "d***@example.com"
 
 
-def test_account_request_is_routed_to_account_agent_without_persisting_password(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_account_request_is_routed_to_account_agent_without_persisting_password(tmp_path) -> None:
     class NoLLM:
         available = False
 
-        def answer(self, *args: object, **kwargs: object) -> None:
+        async def answer(self, *args: object, **kwargs: object) -> None:
             return None
 
     memory = ConversationMemory()
     orchestrator = MultiAgentOrchestrator(memory=memory, tools=CustomerServiceTools(database=Database(str(tmp_path / "account-route.db"))), llm=NoLLM())
 
-    result = orchestrator.chat(
+    result = (await orchestrator.chat(
         "account-route", "我要注册账户", "demo-user", "CUST-001",
         {"password": "AccountPass123"},
-    )
+    ))
 
     assert result.agent == "account_agent"
     assert result.status == "finish"
-    saved = memory.get_task_state("account-route")["workflow_state"]
+    saved = (await memory.get_task_state("account-route"))["workflow_state"]
     assert "AccountPass123" not in saved
 
 
-def test_ambiguous_recommendation_uses_sanitized_profile_and_llm_is_limited_to_catalogue(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_ambiguous_recommendation_uses_sanitized_profile_and_llm_is_limited_to_catalogue(tmp_path) -> None:
     class ProductLLM:
         available = True
 
         def __init__(self) -> None:
             self.requests: list[str] = []
 
-        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
             self.requests.append(message)
             if "catalogue" in message:
                 return '{"recommendations":[{"product_no":"WARM-002","recommendation_reason":"目录说明其可拆洗绒布套适合办公室或通勤使用"}],"follow_up_question":null}'
@@ -528,11 +542,11 @@ def test_ambiguous_recommendation_uses_sanitized_profile_and_llm_is_limited_to_c
     tools = CustomerServiceTools(database=database)
     llm = ProductLLM()
     agent = ProductRecommendationAgent(tools.scope("recommendation_agent", "search_products"), llm, tools)
-    report = agent.run(WorkflowState(
+    report = (await agent.run(WorkflowState(
         session_id="profile-recommendation", user_id="profile-user", customer_no="CUST-001",
         message="给我推荐商品", intent="product_recommendation", intent_confidence=1.0,
         user_profile={"preferred_scene": "办公室通勤"},
-    ))
+    )))
 
     assert report.facts["recommended_product_nos"] == ["WARM-002"]
     assert "可拆洗绒布暖水袋" in report.answer
@@ -541,14 +555,15 @@ def test_ambiguous_recommendation_uses_sanitized_profile_and_llm_is_limited_to_c
     assert report.tool_calls[0]["name"] == "search_products"
 
 
-def test_account_agent_uses_llm_for_tool_selection_without_sending_passwords(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_account_agent_uses_llm_for_tool_selection_without_sending_passwords(tmp_path) -> None:
     class AccountActionLLM:
         available = True
 
         def __init__(self) -> None:
             self.messages: list[str] = []
 
-        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
             self.messages.append(message)
             return '{"tool":"change_account_password"}'
 
@@ -562,11 +577,11 @@ def test_account_agent_uses_llm_for_tool_selection_without_sending_passwords(tmp
         tools,
     )
 
-    report = agent.run(WorkflowState(
+    report = (await agent.run(WorkflowState(
         session_id="account-llm", user_id="demo-user", customer_no="CUST-001",
         message="请帮我更新登录密码", intent="account", intent_confidence=1.0,
         account_operation={"current_password": "AccountPass123", "new_password": "NewAccountPass456"},
-    ))
+    )))
 
     assert report.facts["password_changed"] is True
     assert report.tool_calls[0]["name"] == "change_account_password"
@@ -574,21 +589,22 @@ def test_account_agent_uses_llm_for_tool_selection_without_sending_passwords(tmp
     assert "NewAccountPass456" not in llm.messages[0]
 
 
-def test_durable_conversation_summary_is_available_to_supervisor() -> None:
+@pytest.mark.anyio
+async def test_durable_conversation_summary_is_available_to_supervisor() -> None:
     class ContextMemory:
         def __init__(self) -> None:
             self.task_state: dict[str, dict[str, str]] = {}
 
-        def add(self, session_id: str, role: str, content: str) -> None:
+        async def add(self, session_id: str, role: str, content: str) -> None:
             pass
 
-        def get_task_state(self, session_id: str) -> dict[str, str]:
+        async def get_task_state(self, session_id: str) -> dict[str, str]:
             return self.task_state.get(session_id, {})
 
-        def set_task_state(self, session_id: str, state: dict[str, str]) -> None:
+        async def set_task_state(self, session_id: str, state: dict[str, str]) -> None:
             self.task_state[session_id] = state
 
-        def context(self, session_id: str, user_id: str) -> dict[str, object]:
+        async def context(self, session_id: str, user_id: str) -> dict[str, object]:
             return {
                 "summary": "较早对话：用户咨询过退款流程，联系电话为13800000000。",
                 "profile": {
@@ -604,13 +620,13 @@ def test_durable_conversation_summary_is_available_to_supervisor() -> None:
         def __init__(self) -> None:
             self.calls: list[tuple[str, str]] = []
 
-        def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> None:
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> None:
             self.calls.append((system_prompt, message))
             return None
 
     llm = RecordingLLM()
     orchestrator = MultiAgentOrchestrator(memory=ContextMemory(), llm=llm)
-    orchestrator.chat("summary-test", "退款政策是什么？", "demo-user", "CUST-001")
+    (await orchestrator.chat("summary-test", "退款政策是什么？", "demo-user", "CUST-001"))
 
     supervisor_view = json.loads(llm.calls[0][1])
     assert supervisor_view["conversation_summary"] == "较早对话：用户咨询过退款流程，联系电话为[REDACTED]。"
@@ -620,11 +636,12 @@ def test_durable_conversation_summary_is_available_to_supervisor() -> None:
     }
 
 
-def test_langgraph_routes_each_worker_through_validator(tmp_path) -> None:
+@pytest.mark.anyio
+async def test_langgraph_routes_each_worker_through_validator(tmp_path) -> None:
     class NoLLM:
         available = False
 
-        def answer(self, *args: object, **kwargs: object) -> None:
+        async def answer(self, *args: object, **kwargs: object) -> None:
             return None
 
     orchestrator = MultiAgentOrchestrator(
@@ -641,7 +658,7 @@ def test_langgraph_routes_each_worker_through_validator(tmp_path) -> None:
     assert {(worker, "validator") for worker in workers} <= edges
     assert not any(source in workers and target in workers for source, target in edges)
 
-    result = orchestrator.chat("langgraph-order", "帮我查订单1001的物流", "demo-user", "CUST-001")
+    result = (await orchestrator.chat("langgraph-order", "帮我查订单1001的物流", "demo-user", "CUST-001"))
     assert result.agent == "order_agent"
     assert "supervisor -> order_agent" in result.trace
     assert "validator accepted -> finish" in result.trace
