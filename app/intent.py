@@ -87,6 +87,11 @@ class FusionIntentRecognizer:
             if any(word in message for word in ("退款", "退货")):
                 scores["refund"] += 2.0
 
+        # A policy/rule question does not start a transactional refund flow.
+        # Keep explicit order-number refund requests on the dedicated workflow.
+        if "order_no" not in entities and any(word in message for word in ("政策", "规则", "说明", "条件")):
+            scores["knowledge"] += 2.0
+
         # The previous unfinished task is a separate context channel, not a hard rule.
         if task_state and task_state.get("intent") in scores:
             scores[task_state["intent"]] += 0.5

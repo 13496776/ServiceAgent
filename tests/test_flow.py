@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.main import app
-from app.agents import AccountAgent, HandoffAgent, MultiAgentOrchestrator, OrderAgent, ProductRecommendationAgent, RefundAgent, WorkflowState
+from app.agents import AccountAgent, HandoffAgent, KnowledgeAgent, MultiAgentOrchestrator, OrderAgent, ProductRecommendationAgent, RefundAgent, WorkflowState
 from app.database import Database
 from app.intent import FusionIntentRecognizer
 from app.memory import ConversationMemory, LayeredMemory
@@ -36,12 +36,90 @@ async def test_supervisor_catalog_and_role_capabilities(client) -> None:
     assert catalog["max_rounds"] == 3
     assert catalog["max_tokens"] == 128000
     agents = catalog["agents"]
-    assert agents["knowledge_agent"]["tools"] == ["search_knowledge"]
+    assert agents["knowledge_agent"]["tools"] == ["query_knowledge_sql"]
     assert agents["recommendation_agent"]["tools"] == ["search_products"]
     assert agents["order_agent"]["tools"] == ["get_owned_order", "list_owned_orders"]
     assert agents["refund_agent"]["tools"] == ["prepare_refund", "submit_refund"]
     assert agents["account_agent"]["tools"] == ["change_account_password", "get_account_info", "register_account_identity", "verify_account_identity"]
     assert all(agent["system_prompt"] for agent in agents.values())
+
+
+@pytest.mark.anyio
+async def test_knowledge_agent_generates_a_read_only_sql_query_before_answering(tmp_path) -> None:
+    class SQLPlanningLLM:
+        available = True
+
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str:
+            if "Generate one read-only SQLite query" in system_prompt:
+                return json.dumps({
+                    "sql": "SELECT doc_no, title, category, content FROM knowledge_documents "
+                    "WHERE active = 1 AND (content LIKE '%退款%' OR keywords LIKE '%退款%') "
+                    "ORDER BY updated_at DESC LIMIT 3"
+                })
+            return "已签收订单在符合条件时可以提交退款申请。[KB-REFUND-001]"
+
+    tools = CustomerServiceTools(database=Database(str(tmp_path / "knowledge.db")))
+    agent = KnowledgeAgent(tools.scope("knowledge_agent", "query_knowledge_sql"), SQLPlanningLLM(), tools)
+    report = await agent.run(WorkflowState(
+        session_id="knowledge-sql", user_id="demo-user", customer_no="CUST-001",
+        message="退款规则是什么", intent="knowledge", intent_confidence=1.0,
+    ))
+
+    assert report.evidence == [{"doc_no": "KB-REFUND-001", "title": "退款规则"}]
+    assert "[KB-REFUND-001]" in report.answer
+    tool_call = report.tool_calls[0]
+    assert tool_call["name"] == "query_knowledge_sql"
+    assert "content LIKE '%退款%'" in tool_call["arguments"]["proposed_sql"]
+    assert tool_call["result"]["accepted"] is True
+    assert tool_call["result"]["executed_sql"].endswith("LIMIT ?")
+
+
+@pytest.mark.anyio
+async def test_knowledge_sql_tool_rejects_writes_and_agent_falls_back_to_safe_query(tmp_path) -> None:
+    class UnsafeSQLLLM:
+        available = True
+
+        async def answer(self, system_prompt: str, message: str, history: list[dict[str, str]], max_tokens: int = 128000) -> str | None:
+            if "Generate one read-only SQLite query" in system_prompt:
+                return json.dumps({"sql": "DELETE FROM knowledge_documents"})
+            return None
+
+    tools = CustomerServiceTools(database=Database(str(tmp_path / "knowledge-safe.db")))
+    rejected = await tools.query_knowledge_sql("DELETE FROM knowledge_documents")
+    assert rejected.data["accepted"] is False
+
+    agent = KnowledgeAgent(tools.scope("knowledge_agent", "query_knowledge_sql"), UnsafeSQLLLM(), tools)
+    report = await agent.run(WorkflowState(
+        session_id="knowledge-safe", user_id="demo-user", customer_no="CUST-001",
+        message="退款规则", intent="knowledge", intent_confidence=1.0,
+    ))
+
+    assert report.evidence
+    assert "fallback_after_rejection" in report.summary
+    assert (await tools.query_knowledge_sql(
+        "SELECT doc_no, title, category, content FROM knowledge_documents WHERE active = 1 LIMIT 5"
+    )).data["documents"]
+
+
+@pytest.mark.anyio
+async def test_policy_question_routes_to_knowledge_agent_and_uses_sql_tool(tmp_path) -> None:
+    class NoLLM:
+        available = False
+
+        async def answer(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    orchestrator = MultiAgentOrchestrator(
+        tools=CustomerServiceTools(database=Database(str(tmp_path / "knowledge-route.db"))),
+        llm=NoLLM(),
+    )
+    result = await orchestrator.chat("knowledge-route", "退款规则是什么？", "demo-user", "CUST-001")
+
+    assert result.intent == "knowledge"
+    assert result.agent == "knowledge_agent"
+    assert result.tool_calls[0]["name"] == "query_knowledge_sql"
+    assert result.tool_calls[0]["result"]["accepted"] is True
+    assert result.summary["evidence"]
 
 
 @pytest.mark.anyio

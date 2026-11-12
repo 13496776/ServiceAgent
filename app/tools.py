@@ -52,6 +52,7 @@ class CustomerServiceTools:
         self.retriever = retriever or HybridRetriever(self.database)
         self._registry: dict[str, Callable[..., Awaitable[ToolResult]]] = {
             "search_knowledge": self.search_knowledge,
+            "query_knowledge_sql": self.query_knowledge_sql,
             "search_products": self.search_products,
             "list_owned_orders": self.list_owned_orders,
             "get_owned_order": self.get_owned_order,
@@ -80,6 +81,14 @@ class CustomerServiceTools:
 
     async def search_knowledge(self, query: str) -> ToolResult:
         return ToolResult("search_knowledge", await run_blocking(self.retriever.search, query))
+
+    async def query_knowledge_sql(self, sql: str) -> ToolResult:
+        """Run only a validated, read-only knowledge-document query."""
+        try:
+            result = await run_blocking(self.database.execute_knowledge_sql, sql)
+        except ValueError as exc:
+            return ToolResult("query_knowledge_sql", {"accepted": False, "reason": str(exc), "documents": []})
+        return ToolResult("query_knowledge_sql", {"accepted": True, **result})
 
     async def search_products(self, query: str, profile: dict[str, Any] | None = None, limit: int = 5) -> ToolResult:
         """Expose a bounded, public catalogue to the recommendation worker."""

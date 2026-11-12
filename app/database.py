@@ -84,6 +84,20 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
 """
 
 
+_KNOWLEDGE_SQL = re.compile(
+    r"^SELECT doc_no, title, category, content FROM knowledge_documents "
+    r"WHERE active = 1"
+    r"(?: AND \((?P<filters>.+)\))?"
+    r"(?: ORDER BY (?P<order_by>doc_no|title|category|updated_at) (?P<direction>ASC|DESC))?"
+    r" LIMIT (?P<limit>[1-5])$",
+    re.IGNORECASE,
+)
+_KNOWLEDGE_SQL_FILTER = re.compile(
+    r"^(?P<column>title|category|content|keywords) LIKE '(?P<value>(?:''|[^'])*)'$",
+    re.IGNORECASE,
+)
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -411,6 +425,50 @@ class Database:
             if score:
                 results.append({"doc_no": row["doc_no"], "title": row["title"], "category": row["category"], "content": row["content"], "score": score})
         return sorted(results, key=lambda item: item["score"], reverse=True)[:limit]
+
+    def execute_knowledge_sql(self, sql: str) -> dict[str, Any]:
+        """Execute a model-proposed query after compiling its restricted read-only grammar.
+
+        The model may select only public knowledge-document fields, filter them
+        with a small LIKE expression, choose a fixed sort field, and request at
+        most five rows. Values are rebound as SQLite parameters; the submitted
+        SQL text is never run directly.
+        """
+        normalized = " ".join(sql.strip().split())
+        match = _KNOWLEDGE_SQL.fullmatch(normalized)
+        if match is None:
+            raise ValueError("query does not match the knowledge read-only SQL grammar")
+
+        parameters: list[Any] = []
+        where = "active = 1"
+        filters = match.group("filters")
+        if filters:
+            clauses = re.split(r"\s+OR\s+", filters, flags=re.IGNORECASE)
+            if not 1 <= len(clauses) <= 4:
+                raise ValueError("knowledge query must contain one to four OR filters")
+            compiled_filters: list[str] = []
+            for clause in clauses:
+                filter_match = _KNOWLEDGE_SQL_FILTER.fullmatch(clause.strip())
+                if filter_match is None:
+                    raise ValueError("knowledge query uses an unsupported filter")
+                column = filter_match.group("column").lower()
+                compiled_filters.append(f"{column} LIKE ?")
+                parameters.append(filter_match.group("value").replace("''", "'"))
+            where += " AND (" + " OR ".join(compiled_filters) + ")"
+
+        order_by = (match.group("order_by") or "updated_at").lower()
+        direction = (match.group("direction") or "DESC").upper()
+        limit = int(match.group("limit"))
+        executed_sql = (
+            "SELECT doc_no, title, category, content FROM knowledge_documents "
+            f"WHERE {where} ORDER BY {order_by} {direction} LIMIT ?"
+        )
+        with self.connection() as conn:
+            rows = conn.execute(executed_sql, [*parameters, limit]).fetchall()
+        return {
+            "executed_sql": executed_sql,
+            "documents": [dict(row) for row in rows],
+        }
 
     @staticmethod
     def _catalog_terms(text: str) -> list[str]:

@@ -6,7 +6,7 @@
 
 | Worker | 专属工具 | 职责 |
 |---|---|---|
-| `knowledge_agent` | `search_knowledge` | 只基于 RAG 证据回答，并引用文档编号 |
+| `knowledge_agent` | `query_knowledge_sql` | 生成受限只读 SQL，经应用验证和参数化编译后检索知识文档，并引用文档编号 |
 | `recommendation_agent` | `search_products` | 从受控公共商品目录中推荐 1 至 3 个商品；意图不明确时结合已脱敏用户画像，无画像时先给出目录推荐，用户不满意后追问使用场景 |
 | `order_agent` | `list_owned_orders`, `get_owned_order` | 在认证客户的订单集中定位并查询订单 |
 | `refund_agent` | `prepare_refund`, `submit_refund` | 校验退款资格，由 LLM 理解确认意图后幂等提交退款 |
@@ -19,7 +19,7 @@
 
 ### 数据访问边界
 
-所有 Agent 都禁止生成或执行 SQL。订单、商品、退款、账户和工单数据访问由 `CustomerServiceTools` 的固定工具契约和 `Database` 中的参数化 SQL 完成；LLM 只接收已授权的结构化工具结果。例如商品推荐看到的是 `search_products({query: string, profile: object, limit: integer}) -> {products: [...]}` 的输入输出契约与返回目录，而不是 `products` 表的 SQL。这让模型可基于字段生成答复，同时不能扩大查询范围、拼接 SQL 或访问未授权字段。
+订单、商品、退款、账户和工单数据访问由 `CustomerServiceTools` 的固定工具契约和 `Database` 中的参数化 SQL 完成；LLM 不生成或执行这些 SQL。`knowledge_agent` 是唯一例外：它可生成 `knowledge_documents` 的只读查询文本，但应用只接受固定列、`active = 1`、最多四个 `LIKE` 条件、允许排序字段和 `LIMIT 1..5` 的语法。应用重新将筛选值绑定为参数后才执行，拒绝写操作、多表、子查询、注释和任意表/列访问。商品推荐看到的是 `search_products({query: string, profile: object, limit: integer}) -> {products: [...]}` 的输入输出契约与返回目录，而不是 `products` 表的 SQL。
 
 人工转接由 LLM 输出 `category`、稳定 `topic` 和可选 `order_no` 的严格 JSON。系统使用认证客户编号与这些规范字段生成幂等键；同一客户针对同一语义问题的不同表述会复用同一张工单。LLM 不可用时使用规则分类降级。
 
@@ -173,7 +173,7 @@ locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
 - 数据层：默认创建 `data/customer_service.db` SQLite 数据库，启动时自动建表并写入演示数据；
 - 业务表：客户、账户凭据、产品、订单、物流、退款申请、客服工单、知识文档；
 - 数据库 API：`/db/customers`、`/db/products`、`/db/orders`、`/db/refunds`、`/db/tickets`、`/db/knowledge`；
-- RAG：`/db/knowledge/search?q=...` 检索知识文档，Knowledge Agent 将检索结果作为上下文交给 DeepSeek；
+- 知识 SQL：`knowledge_agent` 先生成受限只读 SQL，应用验证并参数化编译后执行，再将命中文档作为上下文交给 DeepSeek；`/db/knowledge/search?q=...` 保留为混合 RAG 检索 API；
 - 商品推荐：`product_recommendation` 意图进入 `recommendation_agent`。该 Agent 只能调用只读 `search_products`，LLM 仅能从返回的目录编号中挑选商品并说明理由；系统固定输出名称、编号、分类、说明和规格特点。没有明确商品需求且没有画像时，先按目录优先级推荐三款；用户表示不满意后才询问使用场景；
 - 混合检索：关键词与向量召回并行执行，通过 RRF 融合、去重与重排输出最终文档；Chroma、SentenceTransformers、CrossEncoder 和 Redis 均有本地降级路径；
 - 检索评测：`GET /eval/retrieval` 输出 Recall@K、MRR、nDCG@K 和逐条用例结果；
@@ -185,7 +185,7 @@ locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 \
 
 当前使用标准库 `sqlite3`，不要求现在就部署外部数据库。数据库路径由 `DATABASE_URL` 控制，默认是 `data/customer_service.db`。数据库访问集中在 `app/database.py`，业务输入/输出模型集中在 `app/db_models.py`，后续迁移 PostgreSQL 时可以替换 Database 实现而不改变 Agent 工具和 API Schema。
 
-结构化业务查询和 RAG 查询是两条不同链路：订单、客户、物流、退款、工单使用 SQL；产品规则、售后政策和技术支持文档使用 `knowledge_documents` 表检索。当前 RAG 是可运行的关键词检索基线，生产环境可以在不改接口的情况下替换为向量检索和重排序。
+结构化业务查询、知识 SQL 和 RAG 查询是三条不同链路：订单、客户、物流、退款、工单使用固定 SQL；`knowledge_agent` 可针对 `knowledge_documents` 生成受限只读 SQL；`/db/knowledge/search` 使用混合 RAG。知识 SQL 不直接执行模型文本，而是验证后编译成参数化 SQLite 查询；模型不可用或 SQL 被拒绝时，使用应用生成的安全回退查询。当前 RAG 是可运行的关键词检索基线，生产环境可以在不改接口的情况下替换为向量检索和重排序。
 
 ### 混合 RAG、Redis 与评测
 

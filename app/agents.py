@@ -46,6 +46,14 @@ class OrderAnswerPayload(BaseModel):
     used_fields: list[str] = Field(default_factory=list, max_length=20)
 
 
+class KnowledgeSQLPayload(BaseModel):
+    """A model-generated SQL statement before application-side validation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sql: str = Field(min_length=1, max_length=2000)
+
+
 class RefundConfirmationPayload(BaseModel):
     """The constrained LLM decision for a previously prepared refund."""
 
@@ -187,15 +195,60 @@ class BaseWorker:
 class KnowledgeAgent(BaseWorker):
     name = "knowledge_agent"
     system_prompt = (
-        "You are the knowledge-answering worker. The application has already retrieved the evidence below. "
+        "You are the knowledge-answering worker. The application has already executed the evidence query below. "
         "Answer only from this supplied evidence; do not rely on external knowledge or invoke any additional tools. "
-        "Data access is application-controlled: never generate SQL or request table access. Evidence items have the shape "
+        "Evidence items have the shape "
         "{doc_no: string, title: string, content: string}; cite factual claims as [doc_no]. "
         "Do not expose PII, and cite every factual claim as [DOC_NO]."
     )
 
+    sql_generation_prompt = (
+        "Generate one read-only SQLite query for the customer's knowledge-base question. "
+        "Return strict JSON only: {\"sql\": \"...\"}. "
+        "Use exactly this shape: SELECT doc_no, title, category, content FROM knowledge_documents "
+        "WHERE active = 1 [AND (COLUMN LIKE 'PATTERN' [OR COLUMN LIKE 'PATTERN']...)] "
+        "[ORDER BY doc_no|title|category|updated_at ASC|DESC] LIMIT N. "
+        "COLUMN may only be title, category, content, or keywords; include one to four LIKE filters; N must be 1 through 5. "
+        "Use SQL single-quote escaping by doubling a quote. Do not use joins, subqueries, comments, semicolons, wildcard tables, "
+        "DML, DDL, PRAGMA, or any table other than knowledge_documents."
+    )
+
+    @staticmethod
+    def _fallback_sql(message: str) -> str:
+        """Keep the demo usable when the SQL-planning LLM is unavailable or invalid."""
+        terms = [
+            term for term in ("退款", "退货", "售后", "物流", "快递", "技术", "故障", "工单", "订单")
+            if term in message
+        ]
+        if not terms:
+            terms = [message.strip()[:200]]
+        filters = " OR ".join(
+            "content LIKE '%%%s%%'" % term.replace("'", "''")
+            for term in terms[:4]
+            if term
+        )
+        return (
+            "SELECT doc_no, title, category, content FROM knowledge_documents "
+            "WHERE active = 1 AND ({0}) "
+            "ORDER BY updated_at DESC LIMIT 5"
+        ).format(filters or "content LIKE '%'")
+
+    async def _generate_sql(self, message: str) -> tuple[str, str]:
+        raw = await self.llm.answer(self.sql_generation_prompt, message, [], max_tokens=300)
+        if raw:
+            try:
+                payload = KnowledgeSQLPayload.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
+                return payload.sql, "llm"
+            except (AttributeError, ValidationError):
+                pass
+        return self._fallback_sql(message), "fallback"
+
     async def run(self, state: WorkflowState) -> WorkerReport:
-        found = await self.tools.call("search_knowledge", query=state.message)
+        proposed_sql, source = await self._generate_sql(state.message)
+        found = await self.tools.call("query_knowledge_sql", sql=proposed_sql)
+        if not found.data["accepted"]:
+            source = "fallback_after_rejection"
+            found = await self.tools.call("query_knowledge_sql", sql=self._fallback_sql(state.message))
         documents = found.data["documents"]
         evidence = [{"doc_no": item["doc_no"], "title": item["title"]} for item in documents]
         context = "\n".join(f"[{item['doc_no']}] {item['title']}: {item['content']}" for item in documents)
@@ -208,10 +261,10 @@ class KnowledgeAgent(BaseWorker):
         return WorkerReport(
             worker=self.name,
             status="finish",
-            summary=f"检索到 {len(evidence)} 条知识证据并生成有引用的答复。",
+            summary=f"通过{source}只读 SQL 检索到 {len(evidence)} 条知识证据并生成有引用的答复。",
             answer=answer,
             evidence=evidence,
-            tool_calls=[self._call_record(found.name, {"query": state.message}, found.data)],
+            tool_calls=[self._call_record(found.name, {"proposed_sql": proposed_sql, "source": source}, found.data)],
         )
 
 
@@ -751,7 +804,7 @@ class MultiAgentOrchestrator:
         self.memory = memory or build_memory(self.tools.database, self.llm)
         self.intent_recognizer = FusionIntentRecognizer()
         self.agents: dict[str, BaseWorker] = {
-            "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "search_knowledge"), self.llm, self.tools),
+            "knowledge_agent": KnowledgeAgent(self.tools.scope("knowledge_agent", "query_knowledge_sql"), self.llm, self.tools),
             "recommendation_agent": ProductRecommendationAgent(self.tools.scope("recommendation_agent", "search_products"), self.llm, self.tools),
             "order_agent": OrderAgent(self.tools.scope("order_agent", "list_owned_orders", "get_owned_order"), self.llm, self.tools),
             "refund_agent": RefundAgent(self.tools.scope("refund_agent", "prepare_refund", "submit_refund"), self.llm, self.tools),
